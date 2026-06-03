@@ -47,6 +47,11 @@ export async function installMockApi(page: Page) {
       meetingIndexBackfillProgress: new Set(),
       installerProgress: new Set(),
       updaterStatus: new Set(),
+      // FluidAudio migration status — broadcast from main at startup;
+      // in tests the harness can drive state via emit() if a spec
+      // wants to assert the wizard's repair-state branches.
+      parakeetFluidMigrationStatus: new Set(),
+      recordingTranscriptChunk: new Set(),
     };
     const stateStorageKey = "__gistlist_mock_state__";
     const promptsStorageKey = "__gistlist_prompts__";
@@ -2044,6 +2049,110 @@ export async function installMockApi(page: Page) {
         persistState();
         return { ok: true };
       },
+      // FluidAudio-era replacement for setupAsr. SetupWizard.tsx and
+      // Settings.tsx both call this when the user selects "Parakeet
+      // (local)" — the Playwright suite needs a mock or those code
+      // paths throw "undefined is not a function" in tests.
+      //
+      // Mirrors the real handler's behavior: emits NDJSON-equivalent
+      // log lines on the same setupAsrLog channel, reports success
+      // unless a failure was scheduled via setNextSetupAsrFailure,
+      // and respects installDelayMs + abort to exercise the cancel
+      // path.
+      async parakeetFluidEnsureModels() {
+        installCallOrder.push("parakeet");
+        setupAsrAbortRequested = false;
+        if (installDelayMs > 0) {
+          const sliceMs = 25;
+          let remaining = installDelayMs;
+          while (remaining > 0) {
+            if (setupAsrAbortRequested) {
+              return {
+                ok: false,
+                error: "Download canceled",
+                failedPhase: "download",
+              };
+            }
+            const wait = Math.min(sliceMs, remaining);
+            await new Promise((r) => setTimeout(r, wait));
+            remaining -= wait;
+          }
+        }
+        if (setupAsrAbortRequested) {
+          return {
+            ok: false,
+            error: "Download canceled",
+            failedPhase: "download",
+          };
+        }
+        if (mockSetupAsrFailure) {
+          const failure = mockSetupAsrFailure;
+          mockSetupAsrFailure = null;
+          for (const line of failure.logLines ?? []) {
+            emit("setupAsrLog", line);
+          }
+          return {
+            ok: false,
+            error: failure.error,
+            failedPhase: failure.failedPhase,
+          };
+        }
+        emit("setupAsrLog", "→ checking which FluidAudio models are present...");
+        emit(
+          "setupAsrLog",
+          "   cache: /mock/Library/Application Support/FluidAudio/Models"
+        );
+        emit("setupAsrLog", "   · Parakeet TDT v3 (batch ASR) (will download)");
+        emit("setupAsrLog", "   · FluidAudio offline diarization (will download)");
+        emit("setupAsrLog", "→ downloading FluidAudio models (this may take a few minutes)...");
+        emit("setupAsrLog", "  start: Parakeet TDT v3 (batch ASR)");
+        emit("setupAsrLog", "  50% — downloading 4/8");
+        emit("setupAsrLog", "  done: parakeet-tdt-v3");
+        emit("setupAsrLog", "  start: FluidAudio offline diarization");
+        emit("setupAsrLog", "  done: offline-diarization");
+        emit("setupAsrLog", "  complete");
+        emit("setupAsrLog", "✓ FluidAudio models ready");
+        // Mark the readiness signal so deps:check returns the helper
+        // path on subsequent polls (mirrors real ipc.ts behavior).
+        depsState.parakeet = "/mock/Contents/Resources/bin/parakeet-fluid";
+        persistState();
+        return { ok: true };
+      },
+      // Synchronous query for late-mounting renderer views. Returns
+      // null in test setup until a spec explicitly drives state via
+      // the test helpers (the real handler caches the startup
+      // broadcast; tests get a fresh process each time so we keep
+      // the mock simple).
+      async parakeetFluidGetMigrationStatus() {
+        return null;
+      },
+      // Transcript sidecar mutation. Mocked as a no-op surface — the
+      // TranscriptView renames + set-as-me UI is gated on `sidecar`
+      // being non-null, and our `read` returns null by default, so
+      // the rename affordances stay hidden in legacy fixtures. Specs
+      // that want to exercise the rename UI can override `read` via
+      // an `__overrides` slot (the existing pattern in this mock).
+      transcriptSidecar: {
+        async read(_runFolder: string) {
+          return null;
+        },
+        async renameSpeaker(
+          _runFolder: string,
+          _speakerId: string,
+          _newLabel: string
+        ) {
+          return null;
+        },
+        async setUserSpeaker(_runFolder: string, _speakerId: string | null) {
+          return null;
+        },
+        async resolveExternalEdit(
+          _runFolder: string,
+          _mode: "discard" | "accept"
+        ) {
+          return null;
+        },
+      },
       llm: {
         async check() {
           return {
@@ -2494,6 +2603,12 @@ export async function installMockApi(page: Page) {
         },
         setupAsrLog(cb) {
           return subscribe("setupAsrLog", cb);
+        },
+        parakeetFluidMigrationStatus(cb) {
+          return subscribe("parakeetFluidMigrationStatus", cb);
+        },
+        recordingTranscriptChunk(cb) {
+          return subscribe("recordingTranscriptChunk", cb);
         },
         setupLlmLog(cb) {
           return subscribe("setupLlmLog", cb);

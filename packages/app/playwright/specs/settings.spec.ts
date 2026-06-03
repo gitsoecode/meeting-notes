@@ -247,9 +247,13 @@ test.describe("Settings", () => {
     await page.reload();
     await settings.openTab("Models");
     await settings.parakeetInstallButton().click();
-    // Confirm dialog appears first
-    await page.getByRole("button", { name: "Install" }).click();
-    await expect(page.getByRole("heading", { name: /Install Parakeet/ })).toBeVisible();
+    // ConfirmDialog button name changed in the FluidAudio migration:
+    // "Install" → "Download". Match either so the spec stays usable
+    // when the wizard rewrite (#11) evolves the copy further.
+    await page.getByRole("button", { name: /^(Download|Install)$/ }).click();
+    await expect(
+      page.getByRole("heading", { name: /Download Parakeet models|Install Parakeet/ })
+    ).toBeVisible();
     await settings.runParakeetSetupButton().click();
     await expect(page.getByText(/Parakeet.*installed/).first()).toBeVisible();
     await settings.setupParakeetCloseButton().click();

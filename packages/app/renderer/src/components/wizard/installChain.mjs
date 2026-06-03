@@ -121,7 +121,7 @@ function isToolReady(tool) {
  *   python?: {path: string|null, source?: string|null, verified?: string},
  *   ollama: {daemon: boolean, verified?: string},
  * }} input.deps
- * @param {string} input.asrProvider                 e.g. "parakeet-mlx" | "openai" | "whisper-local"
+ * @param {string} input.asrProvider                 e.g. "parakeet-fluid" | "parakeet-mlx" | "openai" | "whisper-local"
  * @param {string} input.llmProvider                 e.g. "ollama" | "claude" | "openai"
  * @param {boolean} input.enableSemanticSearch
  * @param {string|null} input.localLlmModel          Selected local LLM model id, or null
@@ -153,13 +153,20 @@ export function deriveRequiredInstalls(input) {
   // built against that Python, so a wrong-arch Python means the venv
   // can't load — re-running the Parakeet chain reinstalls Python and
   // rebuilds the venv against it.
-  if (input.asrProvider === "parakeet-mlx") {
-    const pythonOk = input.deps.python ? isToolReady(input.deps.python) : true;
+  if (input.asrProvider === "parakeet-fluid" || input.asrProvider === "parakeet-mlx") {
+    // Both stored values route to the FluidAudio helper now (legacy
+    // parakeet-mlx in stored configs is auto-recognized by the engine
+    // and routed through to the new path; see createAsrProvider).
+    // The user-visible install step is the same in both cases.
     list.push({
       id: "parakeet",
-      name: "Parakeet",
-      estimatedBytes: 1 * 1024 * 1024 * 1024, // ~1 GB (Python + venv + weights)
-      alreadyReady: isToolReady(input.deps.parakeet) && pythonOk,
+      name: "Parakeet (FluidAudio)",
+      // Model weights only — the helper binary itself is bundled and
+      // adds 0 bytes to the install delta. ~600 MB Parakeet TDT v3 +
+      // ~50-200 MB diarization (measure during implementation; rough
+      // estimate for now).
+      estimatedBytes: 700 * 1024 * 1024,
+      alreadyReady: isToolReady(input.deps.parakeet),
     });
   }
 

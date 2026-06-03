@@ -9,6 +9,7 @@ import type {
   HardwareInfoDTO,
   InitConfigRequest,
   InstallerProgressEvent,
+  ParakeetFluidMigrationStatus,
 } from "../../../shared/ipc";
 import {
   recommendLocalModel,
@@ -180,7 +181,21 @@ export function SetupWizard({ onComplete, initialConfig, onCancel }: SetupWizard
   const [customRetentionDays, setCustomRetentionDays] = useState<string>(seedRetention.custom);
 
   const [asrProvider, setAsrProvider] =
-    useState<AppConfigDTO["asr_provider"]>(initialConfig?.asr_provider ?? "parakeet-mlx");
+    useState<AppConfigDTO["asr_provider"]>(initialConfig?.asr_provider ?? "parakeet-fluid");
+  /**
+   * Cached migration status from main. Populated by:
+   *   - One-shot query on mount (covers the case where the startup
+   *     broadcast fired before this view mounted).
+   *   - Subscription to live updates over the
+   *     `parakeet-fluid:migration-status` channel.
+   *
+   * Drives a banner above the Parakeet provider section that surfaces
+   * "helper missing" / "unsupported platform" / "helper failed"
+   * states as actionable repair UI instead of letting the user click
+   * Install and hit a runtime error.
+   */
+  const [migrationStatus, setMigrationStatus] =
+    useState<ParakeetFluidMigrationStatus | null>(null);
   const [claudeKey, setClaudeKey] = useState("");
   const [openaiKey, setOpenaiKey] = useState("");
   const [hasClaude, setHasClaude] = useState<boolean>(false);
@@ -298,6 +313,30 @@ export function SetupWizard({ onComplete, initialConfig, onCancel }: SetupWizard
     };
   }, []);
 
+  // FluidAudio migration status — read the cached snapshot (covers the
+  // case where main's startup broadcast fired before this view
+  // mounted), then subscribe for live updates. The banner rendered
+  // below the provider Select uses this state to surface repair
+  // affordances ("Download local transcription models", "Reinstall —
+  // helper missing", etc.) so a missing-model state never silently
+  // becomes a runtime ASR error.
+  useEffect(() => {
+    let mounted = true;
+    api.parakeetFluidGetMigrationStatus().then((status) => {
+      if (mounted) setMigrationStatus(status);
+    }).catch(() => {
+      // Non-fatal — main may still be booting; the live subscription
+      // will catch us up when the startup check completes.
+    });
+    const unsub = api.on.parakeetFluidMigrationStatus((status) => {
+      if (mounted) setMigrationStatus(status);
+    });
+    return () => {
+      mounted = false;
+      unsub();
+    };
+  }, []);
+
   useEffect(() => {
     const node = installLogRef.current;
     if (!node) return;
@@ -352,11 +391,15 @@ export function SetupWizard({ onComplete, initialConfig, onCancel }: SetupWizard
     localLlmModel,
   ]);
 
-  // Parakeet (MLX) doesn't run on Intel Macs. If hardware detection comes
-  // back as Intel and the user is still on the parakeet-mlx default,
+  // Parakeet (FluidAudio) is Apple-Silicon-only — same hardware
+  // constraint as the legacy MLX path. If hardware detection comes
+  // back as Intel and the user is still on a Parakeet default,
   // auto-switch to OpenAI cloud ASR — the only working option on x64.
   useEffect(() => {
-    if (hardware?.appleSilicon === false && asrProvider === "parakeet-mlx") {
+    if (
+      hardware?.appleSilicon === false &&
+      (asrProvider === "parakeet-fluid" || asrProvider === "parakeet-mlx")
+    ) {
       setAsrProvider("openai");
     }
   }, [hardware?.appleSilicon, asrProvider]);
@@ -617,11 +660,18 @@ export function SetupWizard({ onComplete, initialConfig, onCancel }: SetupWizard
   }, [localLlmModel]);
 
   const installParakeet = useCallback(async (): Promise<void> => {
-    // setup-asr returns { ok, error, failedPhase } (mirrors deps:install).
-    // The auto-chain installs ffmpeg + ffprobe + Python before building
-    // the venv, so this single call is the user-visible "Install
-    // Parakeet" action.
-    const result = await api.setupAsr({ force: false });
+    // FluidAudio-era install. The helper binary is bundled with the
+    // app, so this step only ensures the model weights are present
+    // in FluidAudio's shared cache (downloads them on miss). Returns
+    // the same `{ ok, error, failedPhase }` shape as the legacy
+    // setupAsr handler and streams progress over the same
+    // `setupAsr:log` channel — no UI changes needed beyond this
+    // dispatch swap.
+    //
+    // The legacy `api.setupAsr(...)` handler + the engine's setupAsr
+    // venv-build function were removed in the FluidAudio cutover.
+    // This RPC is the only install path now.
+    const result = await api.parakeetFluidEnsureModels();
     if (!result.ok) {
       const phase = result.failedPhase ? ` [${result.failedPhase}]` : "";
       throw new Error(
@@ -1135,7 +1185,7 @@ export function SetupWizard({ onComplete, initialConfig, onCancel }: SetupWizard
                           see Parakeet flash in before the hint below
                           replaces it. */}
                       {hardware?.appleSilicon === true && (
-                        <SelectItem value="parakeet-mlx">Parakeet (local)</SelectItem>
+                        <SelectItem value="parakeet-fluid">Parakeet (local)</SelectItem>
                       )}
                       <SelectItem value="openai">OpenAI (cloud)</SelectItem>
                       {/* whisper.cpp (local) intentionally hidden for first
@@ -1157,6 +1207,49 @@ export function SetupWizard({ onComplete, initialConfig, onCancel }: SetupWizard
                       Intel Macs use OpenAI cloud transcription instead.
                     </Hint>
                   )}
+                  {/* Migration status surface. Renders a repair hint when
+                      the parakeet-fluid helper preflight reported a
+                      non-trivial state. This is the minimum hook for
+                      Task #11's wizard rewrite (full repair UX); for
+                      now it just makes sure the user is informed
+                      instead of hitting a runtime ASR failure later. */}
+                  {asrProvider === "parakeet-fluid" &&
+                    migrationStatus !== null &&
+                    migrationStatus.kind !== "ready" &&
+                    migrationStatus.kind !== "not-needed" && (
+                      <Hint>
+                        {migrationStatus.kind === "models-missing" && (
+                          <>
+                            Local transcription needs model weights downloaded
+                            from FluidAudio. The wizard's install step below
+                            will fetch them (~700 MB).
+                          </>
+                        )}
+                        {migrationStatus.kind === "helper-missing" && (
+                          <>
+                            The Parakeet helper binary is missing from this
+                            install. Reinstall the app, or pick OpenAI cloud
+                            transcription as a fallback.
+                          </>
+                        )}
+                        {migrationStatus.kind === "helper-failed" && (
+                          <>
+                            The Parakeet helper failed a startup check (
+                            {migrationStatus.message}). Reinstall the app, or
+                            pick OpenAI cloud transcription as a fallback.
+                          </>
+                        )}
+                        {migrationStatus.kind === "unsupported-platform" && (
+                          <>
+                            This machine doesn't support local Parakeet
+                            transcription (reason
+                            {migrationStatus.reasons.length === 1 ? "" : "s"}:{" "}
+                            {migrationStatus.reasons.join(", ")}). Use OpenAI
+                            cloud transcription instead.
+                          </>
+                        )}
+                      </Hint>
+                    )}
                 </Field>
 
                 <Field label="Summarization (LLM)">

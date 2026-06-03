@@ -3,6 +3,7 @@ import { PanelLeft, PanelLeftClose } from "lucide-react";
 import type { ImperativePanelHandle } from "react-resizable-panels";
 import type { RecordingStatus } from "../../../shared/ipc";
 import { LiveChannelMeters } from "../components/LiveChannelMeters";
+import { LiveTranscriptInspector } from "../components/recording/LiveTranscriptInspector";
 import { MarkdownEditor } from "../components/MarkdownEditor";
 import {
   PipelineStatus,
@@ -46,6 +47,21 @@ const PREP_SIZE_KEY = "meeting-workspace.prep-size";
 const PREP_MIN_PCT = 25;
 const PREP_MAX_PCT = 75;
 const DEFAULT_PREP_PCT = 40;
+
+/**
+ * Feature flag for the in-recording live transcript inspector.
+ *
+ * OFF for this release: the full UI + IPC + streaming-helper
+ * scaffolding is in place (LiveTranscriptInspector, the
+ * `recording:transcript-chunk` channel, `parakeet-fluid stream`), but
+ * the PCM tee that feeds real audio into the streaming helper is a
+ * hardware-validated spike that hasn't landed (see
+ * docs/plans/parakeet-fluid-migration-handoff.md, Task #18). Mounting
+ * the inspector now would show an "enable live transcript" affordance
+ * that goes nowhere. Flip this to `true` in the follow-up PR once the
+ * tee is wired and the streaming-model download path is implemented.
+ */
+const LIVE_TRANSCRIPT_ENABLED = false;
 
 function readInitialPrepSize(): number {
   if (typeof window === "undefined") return DEFAULT_PREP_PCT;
@@ -200,6 +216,21 @@ export function MeetingWorkspaceView({
           )}
           {sections.length > 0 && <PipelineStatus sections={sections} title="Live processing" />}
         </div>
+      )}
+
+      {/* In-recording transcript inspector. Subscribes to the live
+          transcript chunk channel; renders a quiet "Transcription"
+          section the user can expand to see partials. Recording-only —
+          when not recording, the canonical TranscriptView in
+          MeetingDetailsView is the source of truth.
+
+          Gated behind LIVE_TRANSCRIPT_ENABLED (off this release) until
+          the PCM tee spike lands — see the flag's docstring. */}
+      {LIVE_TRANSCRIPT_ENABLED && (
+        <LiveTranscriptInspector
+          runFolder={recording.run_folder ?? null}
+          isRecording={isRecording}
+        />
       )}
     </div>
   );

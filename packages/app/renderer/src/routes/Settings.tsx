@@ -473,9 +473,10 @@ export function Settings({ config, onChange, onReopenWizard }: SettingsProps) {
                     <SelectValue placeholder="Select provider" />
                   </SelectTrigger>
                   <SelectContent>
-                    {/* Parakeet runs on MLX, which is Apple-Silicon-only.
-                        Render the option only when hardware detection
-                        has positively confirmed Apple Silicon — using
+                    {/* Parakeet (FluidAudio) targets the Apple Neural
+                        Engine, so it's Apple-Silicon-only. Render the
+                        option only when hardware detection has
+                        positively confirmed Apple Silicon — using
                         `=== true` (not `!== false`) so the option is
                         hidden during the brief unknown-hardware window
                         between mount and detectHardware() resolving.
@@ -483,7 +484,7 @@ export function Settings({ config, onChange, onReopenWizard }: SettingsProps) {
                         unresolved hardware Parakeet is hidden too,
                         with a "Checking hardware…" hint below. */}
                     {appleSilicon === true && (
-                      <SelectItem value="parakeet-mlx">Parakeet (local, MLX)</SelectItem>
+                      <SelectItem value="parakeet-fluid">Parakeet (local)</SelectItem>
                     )}
                     <SelectItem value="openai">OpenAI Whisper (cloud)</SelectItem>
                     {/* Keep showing whisper.cpp (local) ONLY when the
@@ -509,38 +510,44 @@ export function Settings({ config, onChange, onReopenWizard }: SettingsProps) {
                     Checking hardware…
                   </p>
                 )}
-                {appleSilicon === false && config.asr_provider === "parakeet-mlx" && (
-                  <p className="text-xs text-[var(--warning)] pt-2">
-                    Local Parakeet transcription requires Apple Silicon.
-                    Switch to OpenAI Whisper to keep transcribing on this
-                    Intel Mac.
-                  </p>
-                )}
+                {appleSilicon === false &&
+                  (config.asr_provider === "parakeet-fluid" ||
+                    config.asr_provider === "parakeet-mlx") && (
+                    <p className="text-xs text-[var(--warning)] pt-2">
+                      Local Parakeet transcription requires Apple Silicon.
+                      Switch to OpenAI Whisper to keep transcribing on this
+                      Intel Mac.
+                    </p>
+                  )}
               </div>
 
-              {/* Parakeet conditional. On Intel Macs (Parakeet's MLX
-                  backend is Apple-Silicon-only) we render only the
-                  steer copy — clicking Install would just trip the
-                  arm64-only Python manifest entry's `manifest`-phase
-                  failure and confuse users who already saw the warning
-                  above. The dropdown gate above hides the option for
-                  fresh configs; this branch covers stale configs whose
-                  asr_provider is already "parakeet-mlx". */}
-              {config.asr_provider === "parakeet-mlx" && appleSilicon === false && (
-                <div className="space-y-2">
-                  <p className="text-xs text-[var(--text-tertiary)]">
-                    Parakeet is unavailable on this Intel Mac. Switch the
-                    transcription provider above to OpenAI Whisper to keep
-                    transcribing.
-                  </p>
-                </div>
-              )}
+              {/* Parakeet conditional for Intel Macs. The FluidAudio
+                  helper is arm64-only and macOS will refuse to exec
+                  it on Intel, so we render only the steer copy here
+                  rather than the download button. The dropdown gate
+                  above hides the option for fresh configs; this
+                  branch covers stale configs that still carry
+                  "parakeet-fluid" or "parakeet-mlx" on a non-arm64
+                  machine. */}
+              {(config.asr_provider === "parakeet-fluid" ||
+                config.asr_provider === "parakeet-mlx") &&
+                appleSilicon === false && (
+                  <div className="space-y-2">
+                    <p className="text-xs text-[var(--text-tertiary)]">
+                      Parakeet is unavailable on this Intel Mac. Switch the
+                      transcription provider above to OpenAI Whisper to keep
+                      transcribing.
+                    </p>
+                  </div>
+                )}
               {/* Show install UI only after hardware is confirmed Apple
                   Silicon (=== true). While hardware is still null we
                   render only the "Checking hardware…" hint above; we
                   don't want a brief flash of the Install button on
                   Intel Macs before detection resolves. */}
-              {config.asr_provider === "parakeet-mlx" && appleSilicon === true && (
+              {(config.asr_provider === "parakeet-fluid" ||
+                config.asr_provider === "parakeet-mlx") &&
+                appleSilicon === true && (
                 <div className="space-y-2">
                   {deps == null ? (
                     <div className="flex items-center gap-2 text-sm text-[var(--text-secondary)]">
@@ -555,40 +562,42 @@ export function Settings({ config, onChange, onReopenWizard }: SettingsProps) {
                         className="text-xs text-[var(--text-tertiary)] underline decoration-dotted hover:text-[var(--text-secondary)]"
                         onClick={() => {
                           setPendingConfirm({
-                            title: "Reinstall Parakeet?",
-                            description: "Rebuilds the Python venv against the pinned runtime and re-runs the smoke test. The Parakeet model weights are kept in the Hugging Face cache so this is faster than the first install.",
-                            confirmLabel: "Reinstall",
+                            title: "Re-download Parakeet models?",
+                            description:
+                              "Re-fetches the FluidAudio model weights into the shared model cache. The helper binary itself is bundled with the app, so no Python or venv is touched.",
+                            confirmLabel: "Re-download",
                             confirmVariant: "default",
                             action: () => setSetupAsrMode("reinstall"),
                           });
                         }}
                       >
-                        Reinstall
+                        Re-download
                       </button>
                     </div>
                   ) : (
                     <div className="space-y-2">
                       <p className="text-sm text-[var(--warning-text)]">Not installed</p>
                       <p className="text-xs text-[var(--text-tertiary)]">
-                        Installs an app-managed Python runtime, ffmpeg if
-                        missing, then the Parakeet model — about 1 GB total.
-                        First run can take several minutes on a slow
-                        connection (model weights download lazily).
+                        Downloads the FluidAudio model weights (Parakeet TDT v3 +
+                        offline diarization) into the shared model cache —
+                        about 700 MB total. The helper binary itself is
+                        bundled with the app; no Python or venv is installed.
                       </p>
                       <Button
                         variant="secondary"
                         size="sm"
                         onClick={() => {
                           setPendingConfirm({
-                            title: "Install Parakeet?",
-                            description: "Installs an app-managed Python runtime, ffmpeg if missing, and the Parakeet model. About 1 GB total. First run can take a few minutes while the model weights download.",
-                            confirmLabel: "Install",
+                            title: "Download Parakeet models?",
+                            description:
+                              "Downloads the FluidAudio model weights (about 700 MB) into the shared model cache. First run can take a few minutes on a slow connection.",
+                            confirmLabel: "Download",
                             confirmVariant: "default",
                             action: () => setSetupAsrMode("install"),
                           });
                         }}
                       >
-                        Install Parakeet
+                        Download models
                       </Button>
                     </div>
                   )}
@@ -1456,10 +1465,14 @@ function SetupAsrModal({
   const [error, setError] = useState<string | null>(null);
 
   const isReinstall = mode === "reinstall";
-  const title = isReinstall ? "Reinstall Parakeet" : "Install Parakeet";
+  const title = isReinstall ? "Re-download Parakeet models" : "Download Parakeet models";
+  // Copy updated for the FluidAudio era: no Python environment is
+  // created here anymore; the helper is bundled with the app and
+  // this dialog only fetches the model weights into FluidAudio's
+  // shared cache (`~/Library/Application Support/FluidAudio/Models/`).
   const description = isReinstall
-    ? "Removes and recreates the Python environment from scratch."
-    : "Creates a Python environment and downloads the Parakeet model.";
+    ? "Re-downloads the FluidAudio model weights into the shared model cache."
+    : "Downloads the FluidAudio model weights into the shared model cache.";
 
   useEffect(() => {
     const unsub = api.on.setupAsrLog((line) => setLog((prev) => [...prev, line]));
@@ -1471,10 +1484,18 @@ function SetupAsrModal({
     setLog([]);
     setError(null);
     try {
-      // setupAsr now returns { ok, error, failedPhase } (mirrors deps:install).
-      // Treating a non-ok result as success used to confidently mark the
-      // dialog "done" even when the install actually failed.
-      const result = await api.setupAsr({ force: isReinstall });
+      // FluidAudio-era install. The helper itself is bundled — this
+      // call only ensures the model weights are present in the
+      // shared cache (no-op when they are). Streams progress over
+      // the same `setupAsr:log` channel as the legacy handler, so
+      // the dialog UI is unchanged.
+      //
+      // Note: `isReinstall` doesn't currently force a fresh download
+      // (the helper's `models --download` is idempotent and skips
+      // already-present models). Reinstall semantics for FluidAudio
+      // are a follow-up — for now, "re-download" behaves like
+      // "download" when models are already present.
+      const result = await api.parakeetFluidEnsureModels();
       if (!result.ok) {
         const phase = result.failedPhase ? ` [${result.failedPhase}]` : "";
         setError(`Install failed${phase}: ${result.error ?? "unknown error"}`);

@@ -27,6 +27,8 @@ import type {
   UpdaterStatus,
   UpdaterPreferences,
   UpdaterSimulatorAction,
+  ParakeetFluidMigrationStatus,
+  RecordingTranscriptChunk,
 } from "../shared/ipc.js";
 
 const api: GistlistApi = {
@@ -133,7 +135,32 @@ const api: GistlistApi = {
     has: (name) => ipcRenderer.invoke("secrets:has", name),
     set: (name, value) => ipcRenderer.invoke("secrets:set", name, value),
   },
-  setupAsr: (opts) => ipcRenderer.invoke("setup-asr", opts),
+  parakeetFluidEnsureModels: () => ipcRenderer.invoke("parakeet-fluid:ensure-models"),
+  transcriptSidecar: {
+    read: (runFolder) =>
+      ipcRenderer.invoke("transcript-sidecar:read", runFolder),
+    renameSpeaker: (runFolder, speakerId, newLabel) =>
+      ipcRenderer.invoke(
+        "transcript-sidecar:rename-speaker",
+        runFolder,
+        speakerId,
+        newLabel
+      ),
+    setUserSpeaker: (runFolder, speakerId) =>
+      ipcRenderer.invoke(
+        "transcript-sidecar:set-user-speaker",
+        runFolder,
+        speakerId
+      ),
+    resolveExternalEdit: (runFolder, mode) =>
+      ipcRenderer.invoke(
+        "transcript-sidecar:resolve-external-edit",
+        runFolder,
+        mode
+      ),
+  },
+  parakeetFluidGetMigrationStatus: () =>
+    ipcRenderer.invoke("parakeet-fluid:get-migration-status"),
   cancelSetupAsr: () => ipcRenderer.send("setup-asr:abort"),
   llm: {
     check: () => ipcRenderer.invoke("llm:check"),
@@ -245,6 +272,24 @@ const api: GistlistApi = {
       const handler = (_e: unknown, line: string) => cb(line);
       ipcRenderer.on("setup-asr:log", handler);
       return () => ipcRenderer.removeListener("setup-asr:log", handler);
+    },
+    parakeetFluidMigrationStatus: (
+      cb: (status: ParakeetFluidMigrationStatus) => void
+    ) => {
+      const handler = (_e: unknown, status: ParakeetFluidMigrationStatus) =>
+        cb(status);
+      ipcRenderer.on("parakeet-fluid:migration-status", handler);
+      return () =>
+        ipcRenderer.removeListener("parakeet-fluid:migration-status", handler);
+    },
+    recordingTranscriptChunk: (
+      cb: (event: RecordingTranscriptChunk) => void
+    ) => {
+      const handler = (_e: unknown, event: RecordingTranscriptChunk) =>
+        cb(event);
+      ipcRenderer.on("recording:transcript-chunk", handler);
+      return () =>
+        ipcRenderer.removeListener("recording:transcript-chunk", handler);
     },
     setupLlmLog: (cb: (line: string) => void) => {
       const handler = (_e: unknown, line: string) => cb(line);

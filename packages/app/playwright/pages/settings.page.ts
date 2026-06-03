@@ -70,8 +70,12 @@ export class SettingsPage {
   }
 
   parakeetInstallButton() {
+    // Copy changed in the FluidAudio migration: "Install Parakeet" →
+    // "Download models" (because the helper binary is now bundled —
+    // only the model weights still need fetching). Accept either to
+    // keep the harness usable against pre-migration builds too.
     return this.card("Transcription").getByRole("button", {
-      name: /Install Parakeet/,
+      name: /Download models|Install Parakeet/,
     });
   }
 
@@ -148,7 +152,12 @@ export class SettingsPage {
   }
 
   runParakeetSetupButton() {
-    return this.page.getByRole("dialog").getByRole("button", { name: /Reinstall|Install/ });
+    // ConfirmDialog button names cover legacy (Install / Reinstall) +
+    // FluidAudio-era (Download / Re-download). Order in the regex
+    // doesn't matter — the dialog only ever shows one of them.
+    return this.page.getByRole("dialog").getByRole("button", {
+      name: /Re-?download|Reinstall|Download|Install/,
+    });
   }
 
   setupParakeetCloseButton() {

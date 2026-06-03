@@ -496,6 +496,8 @@ export function MeetingDetailsView(props: MeetingDetailsViewProps) {
                 searchQuery={searchQuery}
                 onMatchesChange={setMatches}
                 currentMatchIndex={currentMatchIndex}
+                runFolder={runFolder}
+                onSidecarChanged={onRefreshDetail}
               />
             </div>
           ) : (

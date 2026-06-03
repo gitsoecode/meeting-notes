@@ -40,7 +40,6 @@ import {
   isProcessAlive,
   stopRecordingProcesses,
   openInObsidian,
-  setupAsr,
   moveDataDirectory,
   testAudioCapture,
 } from "@gistlist/engine";
@@ -191,18 +190,26 @@ program
     }
 
     const asrProvider = await prompter.ask(
-      "ASR provider (parakeet-mlx, openai, or whisper-local)",
+      "ASR provider (parakeet-fluid, openai, or whisper-local)",
       DEFAULT_CONFIG.asr_provider
     );
     const micDevice = await prompter.ask("Microphone device (AVFoundation name)", DEFAULT_CONFIG.recording.mic_device);
     const systemDevice = await prompter.ask("System audio device (e.g., BlackHole 2ch)", DEFAULT_CONFIG.recording.system_device);
 
+    // Normalize to the supported set. Unknown / default input maps to
+    // "parakeet-fluid" (the FluidAudio local path), matching
+    // DEFAULT_CONFIG.asr_provider. A stored "parakeet-mlx" from a
+    // pre-migration config is still recognized by the engine (it
+    // routes through to parakeet-fluid at runtime), but the CLI
+    // doesn't offer it as a fresh choice anymore.
     const normalizedAsr: AppConfig["asr_provider"] =
       asrProvider === "whisper-local"
         ? "whisper-local"
         : asrProvider === "openai"
           ? "openai"
-          : "parakeet-mlx";
+          : asrProvider === "parakeet-mlx"
+            ? "parakeet-mlx"
+            : "parakeet-fluid";
 
     // --- API keys → macOS Keychain ---
     console.log("\n  API keys (stored in macOS Keychain under service 'gistlist')");
@@ -243,6 +250,7 @@ program
       llm_provider: "claude",
       whisper_local: DEFAULT_CONFIG.whisper_local,
       parakeet_mlx: DEFAULT_CONFIG.parakeet_mlx,
+      parakeet_fluid: DEFAULT_CONFIG.parakeet_fluid,
       claude: DEFAULT_CONFIG.claude,
       openai: DEFAULT_CONFIG.openai,
       ollama: DEFAULT_CONFIG.ollama,
@@ -304,19 +312,46 @@ program
     }
   });
 
-// --- setup-asr ---
+// --- setup-asr (FluidAudio-era) ---
+//
+// Replaced the old Python+mlx-audio install chain. The helper binary
+// (`parakeet-fluid`) is bundled with the Electron app; CLI consumers
+// must either set PARAKEET_FLUID_BINARY to its path, drop a copy at
+// ~/.gistlist/bin/parakeet-fluid, or install the desktop app and
+// borrow its bundled helper. Once the binary is reachable, this
+// command just spawns `parakeet-fluid models --download --model batch`
+// to populate FluidAudio's shared model cache.
 program
   .command("setup-asr")
-  .description("Install Parakeet (mlx-audio) into an isolated venv and wire it into config")
-  .option("--force", "Remove any existing venv before installing")
-  .action(async (opts: { force?: boolean }) => {
-    try {
-      await setupAsr({ force: opts.force, onLog: (line) => console.log(line) });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.error(`\n  ✗ setup-asr failed:\n${msg}\n`);
+  .description("Download FluidAudio Parakeet models into the shared model cache")
+  .action(async () => {
+    // NOTE: no `--force` flag. The FluidAudio model cache at
+    // ~/Library/Application Support/FluidAudio/Models/ is SHARED with
+    // any other FluidAudio-based app the user has installed (Voice Ink,
+    // Spokenly, etc.). A `--force` that deletes those model dirs would
+    // pull the rug out from under other apps' transcription. The
+    // helper's `models --download` is idempotent — it skips models
+    // already present and re-fetches missing ones — so a plain re-run
+    // is the correct "repair" behavior. If a model is genuinely
+    // corrupt, the user can manually remove its subdir, but the CLI
+    // won't do shared-cache deletion on their behalf.
+    const binaryPath =
+      process.env.PARAKEET_FLUID_BINARY ||
+      `${process.env.HOME}/.gistlist/bin/parakeet-fluid`;
+    const fs = await import("node:fs");
+    if (!fs.existsSync(binaryPath)) {
+      console.error(
+        `\n  ✗ parakeet-fluid helper not found at ${binaryPath}.\n` +
+          `    Set PARAKEET_FLUID_BINARY to its location, or install the\n` +
+          `    Gistlist desktop app and copy its bundled helper from\n` +
+          `    Gistlist.app/Contents/Resources/bin/parakeet-fluid.\n`
+      );
       process.exit(1);
     }
+    const { spawn } = await import("node:child_process");
+    const args = ["models", "--download", "--model", "batch"];
+    const child = spawn(binaryPath, args, { stdio: "inherit" });
+    child.on("close", (code) => process.exit(code ?? 0));
   });
 
 // --- start ---

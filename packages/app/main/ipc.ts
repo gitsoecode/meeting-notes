@@ -24,7 +24,6 @@ import {
   DEFAULT_PROMPTS_DIR,
   openInObsidian,
   createAppLogger,
-  setupAsr,
   setupLlm,
   checkOllama,
   listOllamaModels,
@@ -71,6 +70,7 @@ import { openFeedbackMail, revealLogsInFinder, openLicensesFile } from "./feedba
 import { startAudioMonitor, stopAudioMonitor, switchMonitorMic } from "./audio-monitor.js";
 import { resolveAudioTeeBinary } from "./audiotee-binary.js";
 import { resolveMicCaptureBinary } from "./mic-capture-binary.js";
+import { resolveParakeetFluidBinary } from "./parakeet-fluid-binary.js";
 import { listAppEntries, listProcesses, trackChildProcess } from "./activity-monitor.js";
 import { detectHardware, isSystemAudioSupported } from "./system.js";
 import { registerMeetingIndexIpc } from "./meeting-index/ipc.js";
@@ -171,6 +171,7 @@ function configToDto(config: AppConfig): AppConfigDTO {
     llm_provider: config.llm_provider,
     whisper_local: config.whisper_local,
     parakeet_mlx: config.parakeet_mlx,
+    parakeet_fluid: config.parakeet_fluid,
     claude: config.claude,
     openai: config.openai,
     ollama: config.ollama,
@@ -195,6 +196,7 @@ function dtoToConfig(dto: AppConfigDTO): AppConfig {
     llm_provider: dto.llm_provider,
     whisper_local: dto.whisper_local,
     parakeet_mlx: dto.parakeet_mlx,
+    parakeet_fluid: dto.parakeet_fluid,
     claude: dto.claude,
     openai: dto.openai,
     ollama: dto.ollama,
@@ -424,6 +426,154 @@ function startProcessRecordingInBackground(req: ProcessRecordingRequest): void {
   });
 }
 
+// ---- parakeet-fluid helper invocation ----
+
+interface ParakeetFluidModelsCheckResult {
+  cachePath: string;
+  allPresent: boolean;
+  models: Array<{
+    id: string;
+    present: boolean;
+    description: string;
+    huggingFaceRepo?: string;
+  }>;
+}
+
+/**
+ * Spawn `parakeet-fluid models --check --for batch` and parse its
+ * JSON output. The helper exits 0 when all required models are
+ * present, non-zero when any are missing — both produce parseable
+ * JSON on stdout, so we accept either exit status as long as the
+ * payload parses.
+ */
+async function runHelperCheck(
+  binaryPath: string,
+  signal: AbortSignal
+): Promise<ParakeetFluidModelsCheckResult> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(binaryPath, ["models", "--check", "--for", "batch"], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    const onAbort = () => {
+      try { child.kill("SIGTERM"); } catch { /* best effort */ }
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    child.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString("utf-8"); });
+    child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString("utf-8"); });
+    child.on("error", (err) => {
+      signal.removeEventListener("abort", onAbort);
+      reject(err);
+    });
+    child.on("close", () => {
+      signal.removeEventListener("abort", onAbort);
+      try {
+        const parsed = JSON.parse(stdout) as ParakeetFluidModelsCheckResult;
+        resolve(parsed);
+      } catch (err) {
+        reject(new Error(
+          `parakeet-fluid models --check produced unparseable output: ${
+            err instanceof Error ? err.message : String(err)
+          }. stderr: ${stderr.slice(0, 500)}`
+        ));
+      }
+    });
+  });
+}
+
+/**
+ * Spawn `parakeet-fluid models --download --model batch` and forward
+ * NDJSON progress to the renderer via the supplied log callback.
+ * Each line of stdout is one NDJSON event from the helper; we surface
+ * it as a human-readable log line and return the exit code.
+ */
+/**
+ * Result shape distinguishing a clean exit code from a signal-kill.
+ * `signal` is set when the process was terminated by a signal (we
+ * SIGTERM on user cancel) — `code` is null in that case. The
+ * handler treats signal-kills as a non-success outcome so a user
+ * cancel never reports "models ready" by accident.
+ */
+type HelperDownloadResult =
+  | { kind: "exited"; code: number }
+  | { kind: "killed"; signal: NodeJS.Signals | null };
+
+async function runHelperDownload(
+  binaryPath: string,
+  log: (line: string) => void,
+  signal: AbortSignal
+): Promise<HelperDownloadResult> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(binaryPath, ["models", "--download", "--model", "batch"], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const onAbort = () => {
+      try { child.kill("SIGTERM"); } catch { /* best effort */ }
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    let buffered = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+      buffered += chunk.toString("utf-8");
+      let nl: number;
+      while ((nl = buffered.indexOf("\n")) !== -1) {
+        const line = buffered.slice(0, nl).trim();
+        buffered = buffered.slice(nl + 1);
+        if (!line) continue;
+        try {
+          const evt = JSON.parse(line) as Record<string, unknown>;
+          const kind = String(evt.event ?? "");
+          if (kind === "start") {
+            log(`  start: ${String(evt.description ?? evt.model ?? "")}`);
+          } else if (kind === "progress") {
+            const phase = (evt.phase ?? {}) as Record<string, unknown>;
+            const pct = typeof evt.fraction === "number"
+              ? `${Math.round((evt.fraction as number) * 100)}%`
+              : "?%";
+            const phaseStr = phase.kind === "downloading" && phase.totalFiles
+              ? `downloading ${phase.completedFiles ?? 0}/${phase.totalFiles}`
+              : phase.kind === "compiling"
+                ? `compiling ${String(phase.modelName ?? "")}`
+                : String(phase.kind ?? "");
+            log(`  ${pct} — ${phaseStr}`);
+          } else if (kind === "done") {
+            log(`  done: ${String(evt.model ?? "")}`);
+          } else if (kind === "error") {
+            log(`  error: ${String(evt.message ?? evt.kind ?? "")}`);
+          } else if (kind === "complete") {
+            log("  complete");
+          }
+        } catch {
+          // Non-JSON line — forward as-is.
+          log(`  ${line}`);
+        }
+      }
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      // Forward stderr verbatim for diagnostics.
+      for (const line of chunk.toString("utf-8").split("\n")) {
+        if (line.trim()) log(`  [stderr] ${line.trim()}`);
+      }
+    });
+    child.on("error", (err) => {
+      signal.removeEventListener("abort", onAbort);
+      reject(err);
+    });
+    child.on("close", (code, sig) => {
+      signal.removeEventListener("abort", onAbort);
+      if (sig !== null) {
+        // Killed by signal (we SIGTERM on cancel). code is null here;
+        // returning `0` would falsely report success. Treat as the
+        // distinct `killed` outcome so the caller can branch on
+        // user-cancel vs. clean exit.
+        resolve({ kind: "killed", signal: sig });
+        return;
+      }
+      resolve({ kind: "exited", code: code ?? 0 });
+    });
+  });
+}
+
 // ---- Handler registration ----
 
 export function registerIpcHandlers(): void {
@@ -493,6 +643,11 @@ export function registerIpcHandlers(): void {
         binary_path: path.join(getConfigDir(), "parakeet-venv", "bin", "mlx_audio.stt.generate"),
         model: "mlx-community/parakeet-tdt-0.6b-v2",
       },
+      // parakeet_fluid.binary_path is normally injected at startup via
+      // setParakeetFluidBinaryPath() — the persisted empty string just
+      // means "use the host-injected path". Users on the CLI may set
+      // it explicitly.
+      parakeet_fluid: existing?.parakeet_fluid ?? { binary_path: "" },
       claude: existing?.claude ?? { model: "claude-sonnet-4-6" },
       openai: existing?.openai ?? { model: "gpt-4o" },
       ollama: {
@@ -925,6 +1080,61 @@ export function registerIpcHandlers(): void {
       throw err;
     }
   });
+
+  // ---- transcript sidecar mutation ----
+  //
+  // Read + mutate the per-meeting `transcript.json` (speaker
+  // registry). The registry drives both the markdown re-render and
+  // the legacy `speaker` enum derivation used by chat-index — so a
+  // rename here propagates end-to-end without the renderer having
+  // to know about either consumer.
+  //
+  // All three handlers validate `runFolder` is under the configured
+  // runs root via `resolveRunPath` before touching disk (preserves
+  // the AGENTS.md guardrail on scoped renderer FS access).
+  ipcMain.handle("transcript-sidecar:read", async (_e, runFolder: string) => {
+    const config = loadConfig();
+    const resolved = resolveRunFolderPath(runFolder, config);
+    const { readTranscriptSidecar } = await import("@gistlist/engine");
+    return readTranscriptSidecar(resolved);
+  });
+
+  ipcMain.handle(
+    "transcript-sidecar:rename-speaker",
+    async (_e, runFolder: string, speakerId: string, newLabel: string) => {
+      const config = loadConfig();
+      const resolved = resolveRunFolderPath(runFolder, config);
+      const trimmed = newLabel.trim();
+      if (!trimmed) {
+        throw new Error("Speaker label cannot be empty");
+      }
+      if (trimmed.length > 80) {
+        throw new Error("Speaker label too long (max 80 chars)");
+      }
+      const { renameSpeaker } = await import("@gistlist/engine");
+      return renameSpeaker(resolved, speakerId, trimmed);
+    }
+  );
+
+  ipcMain.handle(
+    "transcript-sidecar:set-user-speaker",
+    async (_e, runFolder: string, speakerId: string | null) => {
+      const config = loadConfig();
+      const resolved = resolveRunFolderPath(runFolder, config);
+      const { setUserSpeaker } = await import("@gistlist/engine");
+      return setUserSpeaker(resolved, speakerId);
+    }
+  );
+
+  ipcMain.handle(
+    "transcript-sidecar:resolve-external-edit",
+    async (_e, runFolder: string, mode: "discard" | "accept") => {
+      const config = loadConfig();
+      const resolved = resolveRunFolderPath(runFolder, config);
+      const { resolveExternalEdit } = await import("@gistlist/engine");
+      return resolveExternalEdit(resolved, mode);
+    }
+  );
 
   ipcMain.handle("runs:get-media-source", async (_e, runFolder: string, fileName: string) => {
     const config = loadConfig();
@@ -1490,277 +1700,104 @@ export function registerIpcHandlers(): void {
     await setSecret(name, value);
   });
 
-  // ---- setup-asr ----
+  // ---- parakeet-fluid:ensure-models ----
   //
-  // One-click Parakeet install. The chain runs entirely in main (so the
-  // engine stays clean of binary-lifecycle code):
+  // The local-transcription install path. The helper binary
+  // (parakeet-fluid) is bundled with the app, so this handler only
+  // needs to make sure the model weights are present in FluidAudio's
+  // shared cache:
   //
-  //   1. ensure ffmpeg + ffprobe via the shared installFfmpegBundle helper
-  //   2. ensure app-managed Python via installTool("python")
-  //   3. inject resolved paths into the engine (setFfmpegPath / setFfprobePath / setPythonPath)
-  //   4. call engine setupAsr — venv build + pip install + smoke test
+  //   1. `parakeet-fluid models --check --for batch` — emits cache
+  //      path + per-model present/missing JSON. If everything's
+  //      present, return ok immediately (no download = instant).
+  //   2. `parakeet-fluid models --download --model batch` if any
+  //      required models are missing. Streams NDJSON progress to the
+  //      renderer via the `setup-asr:log` channel — kept under that
+  //      name (vs. renaming to something FluidAudio-flavored) because
+  //      the renderer's existing log-streaming plumbing handles it
+  //      without changes and the channel name is internal.
   //
-  // The contract is `{ ok, error, failedPhase }` (mirrors deps:install)
-  // so the renderer can render the same `[<phase>]: ...` UX without
-  // string-parsing the thrown Error.
-  ipcMain.handle("setup-asr", async (_e, opts: { force?: boolean }): Promise<DepsInstallResult> => {
-    const log = (line: string) => broadcastToAll("setup-asr:log", line);
-    // Single AbortController owned by this invocation. The renderer can
-    // cancel via the "setup-asr:abort" channel below; the controller
-    // also fires if the renderer disconnects mid-install (Electron
-    // garbage-collects ipcMain handlers when no window is left).
-    const controller = new AbortController();
-    const onAbort = () => controller.abort();
-    ipcMain.once("setup-asr:abort", onAbort);
-    try {
-      // Step 1: ffmpeg + ffprobe
-      log("→ ensuring ffmpeg + ffprobe");
-      const bundleResult = await installFfmpegBundle({
-        signal: controller.signal,
-        onProgress: (event) => {
-          broadcastToAll("installer-progress", event);
-          if (event.phase === "download" && event.bytesDone !== undefined) {
-            const total = event.bytesTotal
-              ? ` / ${humanBytes(event.bytesTotal)}`
-              : "";
-            log(`  ${event.tool} download: ${humanBytes(event.bytesDone)}${total}`);
-          } else if (event.phase === "failed") {
-            log(`  ✘ ${event.tool}: ${event.error ?? "unknown"}`);
-          } else {
-            log(`  ${event.tool} ${event.phase}…`);
-          }
-        },
-      });
-      if (!bundleResult.ok) {
-        return {
-          ok: false,
-          error: `ffmpeg bundle install failed: ${bundleResult.error}`,
-          failedPhase: bundleResult.phase,
-        };
-      }
-      if (bundleResult.installed.length > 0) {
-        log(`  ✓ installed: ${bundleResult.installed.join(", ")}`);
-      } else {
-        log(`  ✓ ffmpeg + ffprobe already present`);
-      }
+  // Returns the `DepsInstallResult` shape that the wizard's chain
+  // hook expects. Cancellation comes through the `setup-asr:abort`
+  // channel (same reasoning — internal name).
+  ipcMain.handle("parakeet-fluid:get-migration-status", async () => {
+    // Returns the cached status from the startup broadcast (or null
+    // if the check hasn't run yet — very-early startup race). The
+    // renderer subscribes to `parakeet-fluid:migration-status` for
+    // updates; this is the snapshot read for late-mounting views.
+    const { getCurrentMigrationStatus } = await import(
+      "./parakeet-fluid-migration.js"
+    );
+    return getCurrentMigrationStatus();
+  });
 
-      // Step 2: app-managed Python.
-      //
-      // Transactional install: we keep the previous Python runtime at
-      // `<binDir>/python-runtime.prev` until the venv build + smoke test
-      // also pass. If the venv side fails, rollbackKeptPrev restores the
-      // old runtime so the user keeps a working Parakeet (modulo the
-      // venv's own .prev rescue inside engine/setup-asr.ts). If both
-      // succeed, commitKeptPrev deletes the kept .prev. The plan calls
-      // this "Single-transaction means a Python bump never leaves the
-      // user with a half-installed runtime + an unusable venv."
-      log("→ ensuring app-managed Python runtime");
-      // Critical: do NOT use resolveBin("python") here. resolveBin falls
-      // back to system PATH, which would let us skip the install when
-      // some random `python3` is on PATH — re-introducing the
-      // "works because the dev had Python installed" class of bug.
-      // isPinnedVersionInstalled checks ONLY <binDir>/python AND
-      // verifies the version matches the manifest's pin, so a manifest
-      // version bump triggers an upgrade install instead of silently
-      // accepting the older runtime.
-      let pythonAlreadyPinned = await isPinnedVersionInstalled("python");
-
-      // Mid-swap crash recovery. If a previous run was killed inside
-      // downloadAndStage's atomic-swap step *after* renaming the old
-      // runtime to `.prev` but *before* the new runtime was put in
-      // place, this run sees `.prev` exists AND the canonical runtime
-      // is missing (so `isPinnedVersionInstalled` is false). Without
-      // recovery, the next install attempt's swap would call
-      // `rmSilent(prevRuntime)` and destroy the user's only known-good
-      // runtime before staging the new one — a fresh-install failure
-      // mid-chain would then leave the user with nothing.
-      //
-      // Restore `.prev` to canonical first, then re-check whether a
-      // new install is needed. If the restored version matches the
-      // manifest pin (manifest didn't bump since the crash) we skip
-      // the install entirely. If it doesn't match, the upgrade install
-      // proceeds with `keepPrev: true` — which legitimately renames
-      // the restored canonical aside again, but now we have a clean
-      // single-transaction slate.
-      if (!pythonAlreadyPinned && hasOrphanedKeptPrev("python")) {
-        const pythonEntry = findEntry("python");
-        if (pythonEntry) {
-          log("  Recovering Python runtime from interrupted swap (restoring .prev)");
-          rollbackKeptPrev(pythonEntry);
-          pythonAlreadyPinned = await isPinnedVersionInstalled("python");
-        }
-      }
-
-      // Adopt any orphaned `<binDir>/python-runtime.prev` left behind by
-      // a previous run that was killed between the Python install and
-      // the venv commit/rollback. Without this, the chain would skip
-      // the install (pinned Python is already there) but never commit
-      // or roll back the orphaned `.prev`, leaving disk waste forever
-      // and — worse — a venv failure on this run would not roll Python
-      // back since pythonInstallNeedsCommit would be false. Treating an
-      // orphan as an in-flight transaction means this run's outcome
-      // commits (success → delete `.prev`) or rolls back (failure →
-      // restore `.prev`).
-      const pythonOrphanFromPriorRun = hasOrphanedKeptPrev("python");
-      let pythonInstallNeedsCommit = pythonOrphanFromPriorRun;
-      if (pythonOrphanFromPriorRun) {
-        log("  Adopting orphaned python-runtime.prev from a previous interrupted run");
-      }
-      if (!pythonAlreadyPinned) {
-        const pythonResult = await installTool({
-          tool: "python",
-          signal: controller.signal,
-          keepPrev: true,
-          onProgress: (event) => {
-            broadcastToAll("installer-progress", event);
-            if (event.phase === "download" && event.bytesDone !== undefined) {
-              const total = event.bytesTotal
-                ? ` / ${humanBytes(event.bytesTotal)}`
-                : "";
-              log(`  python download: ${humanBytes(event.bytesDone)}${total}`);
-            } else if (event.phase === "failed") {
-              log(`  ✘ python: ${event.error ?? "unknown"}`);
-            } else {
-              log(`  python ${event.phase}…`);
-            }
-          },
-        });
-        if (!pythonResult.ok) {
+  ipcMain.handle(
+    "parakeet-fluid:ensure-models",
+    async (): Promise<DepsInstallResult> => {
+      const log = (line: string) => broadcastToAll("setup-asr:log", line);
+      const controller = new AbortController();
+      const onAbort = () => controller.abort();
+      ipcMain.once("setup-asr:abort", onAbort);
+      try {
+        const binaryPath = resolveParakeetFluidBinary();
+        if (!binaryPath) {
+          log(
+            "✘ parakeet-fluid helper not found in app bundle. Reinstall the app, or run `npm run build:parakeet-fluid` in dev."
+          );
           return {
             ok: false,
-            error: `Python runtime install failed: ${pythonResult.error}`,
-            failedPhase: pythonResult.phase,
+            error: "parakeet-fluid binary not bundled",
+            failedPhase: "verify-exec",
           };
         }
-        log("  ✓ Python runtime installed");
-        pythonInstallNeedsCommit = true;
-      } else if (pythonOrphanFromPriorRun) {
-        log("  ✓ Python runtime already present (with adopted .prev)");
-      } else {
-        log("  ✓ Python runtime already present");
-      }
 
-      // Step 3: inject resolved paths into engine. We just installed
-      // ffmpeg + ffprobe (via `installFfmpegBundle`, which calls
-      // `isPinnedVersionInstalled` — arch + verifyExec validated) and
-      // Python (via `installTool`'s download → verifyExec pipeline), so
-      // these binaries are known-good. Still, route through the same
-      // `resolveAndValidate` invariant the rest of the codebase uses,
-      // so a regression in any of those install paths surfaces here as
-      // a fail-fast chain failure rather than silently injecting a
-      // bad path.
-      //
-      // Critical: a validation failure here happens AFTER Python may
-      // have been installed with `keepPrev: true`. Returning early
-      // without rolling back leaks an orphaned `<binDir>/python-runtime.prev`
-      // forever and can leave the user with a half-replaced runtime.
-      // Failures route through `failChainWithRollback` which mirrors
-      // the venv try/catch's rollback semantics — `pythonInstallNeedsCommit`
-      // gates whether `rollbackKeptPrev` runs.
-      const failChainWithRollback = (
-        failedPhase: "verify-exec",
-        error: string
-      ): DepsInstallResult => {
-        if (pythonInstallNeedsCommit) {
-          const pythonEntry = findEntry("python");
-          if (pythonEntry) {
-            log("  ✘ post-install validation failed — rolling Python runtime back");
-            rollbackKeptPrev(pythonEntry);
-          }
+        log("→ checking which FluidAudio models are present...");
+        const checkResult = await runHelperCheck(binaryPath, controller.signal);
+        log(`   cache: ${checkResult.cachePath}`);
+        for (const m of checkResult.models) {
+          log(
+            `   ${m.present ? "✓" : "·"} ${m.description}` +
+              (m.present ? " (present)" : ` (will download)`)
+          );
         }
-        return { ok: false, error, failedPhase };
-      };
-      const ffmpegInject = await resolveAndValidate("ffmpeg");
-      if (!ffmpegInject.injectable || !ffmpegInject.path) {
-        return failChainWithRollback(
-          "verify-exec",
-          "ffmpeg installed but failed post-install validation (arch or verifyExec)"
-        );
-      }
-      setFfmpegPath(ffmpegInject.path);
-      const ffprobeInject = await resolveAndValidate("ffprobe");
-      if (!ffprobeInject.injectable || !ffprobeInject.path) {
-        return failChainWithRollback(
-          "verify-exec",
-          "ffprobe installed but failed post-install validation (arch or verifyExec)"
-        );
-      }
-      setFfprobePath(ffprobeInject.path);
-      const pythonInject = await resolveAndValidate("python");
-      if (!pythonInject.injectable || !pythonInject.path) {
-        return failChainWithRollback(
-          "verify-exec",
-          "Python runtime installed but failed post-install validation (arch or verifyExec)"
-        );
-      }
-      setPythonPath(pythonInject.path);
 
-      // Step 4: engine venv build + pip + smoke test. If this throws,
-      // the catch below rolls Python back to the previous version so
-      // the user isn't left with a half-installed runtime.
-      log("→ building venv and installing mlx-audio");
-      // The engine emits "Running smoke test (downloads Parakeet weights
-      // on first run, ...)" when it kicks off the combined download +
-      // smoke test (one Python invocation that loads weights and
-      // transcribes — see engine/setup-asr.ts:runSmokeTest). The
-      // wizard's 4-step rail in DependencyInstallProgress expects a
-      // `→`-prefixed boundary to advance to "Speech model", so we
-      // synthesize one when that engine line comes through.
-      //
-      // Why a single boundary, not two: the smoke-test subprocess has
-      // no observable signal between weights-loaded and transcription-
-      // start. A separate "Verify" rail step would either fire too
-      // late (only on the success line) or simultaneously with
-      // speech-model (visually implying both are running). The activity
-      // stream still surfaces the engine's "✓ Smoke test transcription:
-      // …" success marker so users see verification happened.
-      let speechModelBoundaryEmitted = false;
-      const engineLog = (line: string) => {
-        if (
-          !speechModelBoundaryEmitted &&
-          /downloads parakeet weights/i.test(line)
-        ) {
-          log("→ Downloading Parakeet weights");
-          speechModelBoundaryEmitted = true;
+        if (checkResult.allPresent) {
+          log("✓ all required FluidAudio models are present");
+          return { ok: true };
         }
-        log(line);
-      };
-      try {
-        await setupAsr({
-          force: opts.force,
-          onLog: engineLog,
-          abort: controller.signal,
-        });
-      } catch (venvErr) {
-        if (pythonInstallNeedsCommit) {
-          const pythonEntry = findEntry("python");
-          if (pythonEntry) {
-            log("  ✘ venv build failed — rolling Python runtime back");
-            rollbackKeptPrev(pythonEntry);
-          }
+
+        log("→ downloading FluidAudio models (this may take a few minutes)...");
+        const dlResult = await runHelperDownload(binaryPath, log, controller.signal);
+        if (dlResult.kind === "killed") {
+          // User-initiated cancel via setup-asr:abort. Don't claim
+          // success — the cache may be partially populated.
+          log(`✘ models --download canceled (signal ${dlResult.signal ?? "unknown"})`);
+          return {
+            ok: false,
+            error: "Download canceled",
+            failedPhase: "download",
+          };
         }
-        throw venvErr;
-      }
+        if (dlResult.code !== 0) {
+          log(`✘ models --download exited with code ${dlResult.code}`);
+          return {
+            ok: false,
+            error: `parakeet-fluid models --download exited ${dlResult.code}`,
+            failedPhase: "verify-exec",
+          };
+        }
 
-      // Step 5: commit. Both Python and venv are healthy; drop the
-      // kept Python `.prev` so disk space goes back to one runtime.
-      if (pythonInstallNeedsCommit) {
-        const pythonEntry = findEntry("python");
-        if (pythonEntry) commitKeptPrev(pythonEntry);
+        log("✓ FluidAudio models ready");
+        return { ok: true };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        log(`✘ parakeet-fluid ensure-models failed: ${message}`);
+        return { ok: false, error: message };
+      } finally {
+        ipcMain.removeListener("setup-asr:abort", onAbort);
       }
-
-      return { ok: true };
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      log(`✘ setup-asr failed: ${message}`);
-      return {
-        ok: false,
-        error: message,
-      };
-    } finally {
-      ipcMain.removeListener("setup-asr:abort", onAbort);
     }
-  });
+  );
 
   // ---- dep install (direct download + verify, no Homebrew) ----
   //
@@ -2198,34 +2235,48 @@ export function registerIpcHandlers(): void {
     // System audio: check macOS version for AudioTee support (14.2+).
     const systemAudioSupported = isSystemAudioSupported();
 
-    // Parakeet: check the default install path rather than the configured path,
-    // because during the Setup Wizard the user hasn't written a config yet and
-    // safeLoadConfig() returns null. This default matches DEFAULT_CONFIG in
-    // engine/core/config.ts — if either changes, this check needs to move.
-    const parakeetBinPath = path.join(
-      os.homedir(),
-      ".gistlist",
-      "parakeet-venv",
-      "bin",
-      "mlx_audio.stt.generate"
-    );
+    // Parakeet readiness — FluidAudio era.
+    //
+    // The OLD check was `fs.statSync(~/.gistlist/parakeet-venv/bin/mlx_audio.stt.generate)`,
+    // which is wrong after the migration: a correct FluidAudio install
+    // can have the old venv deleted (after cleanupAfterFirstSuccess)
+    // OR have never had it (fresh install). The wizard would then
+    // re-offer "install Parakeet" on a working install.
+    //
+    // The right signal is "are FluidAudio's batch models present in
+    // its shared cache?" — which `parakeet-fluid models --check
+    // --for batch` answers definitively. Call the bundled helper and
+    // report its allPresent result.
+    const helperPath = resolveParakeetFluidBinary();
     let parakeetPath: string | null = null;
-    try {
-      const st = fs.statSync(parakeetBinPath);
-      // Executable bit check — if the file is there but not executable the
-      // venv is broken and we should offer to reinstall.
-      if (st.isFile() && (st.mode & 0o111) !== 0) {
-        parakeetPath = parakeetBinPath;
+    let parakeetSource: ResolvedTool["source"] = null;
+    if (helperPath) {
+      try {
+        const checkResult = await runHelperCheck(
+          helperPath,
+          // Fresh AbortController per call — deps:check has no user-
+          // facing cancel; the check is fast (<1s warm) so a hung
+          // helper is itself a signal worth surfacing as missing.
+          AbortSignal.timeout(10_000)
+        );
+        if (checkResult.allPresent) {
+          // Report the helper path itself as the "binary" — that's
+          // what the engine spawns. The cache path is in
+          // checkResult.cachePath for diagnostics; not exposed here
+          // because ResolvedTool's shape is flat.
+          parakeetPath = helperPath;
+          parakeetSource = "bundled";
+        }
+      } catch {
+        // Helper threw or timed out — treat as missing. The migration
+        // status broadcast (parakeet-fluid:migration-status) carries
+        // the richer error state for the renderer's repair UI.
+        parakeetPath = null;
       }
-    } catch {
-      parakeetPath = null;
     }
-    // Parakeet always lives under ~/.gistlist/parakeet-venv when present —
-    // it's app-managed, not bundled and not on PATH. We tag it as
-    // "app-installed" to match other wizard-managed tools.
     const parakeet: ResolvedTool = {
       path: parakeetPath,
-      source: parakeetPath ? "app-installed" : null,
+      source: parakeetSource,
       version: null,
       verified: parakeetPath ? "verified" : "missing",
     };

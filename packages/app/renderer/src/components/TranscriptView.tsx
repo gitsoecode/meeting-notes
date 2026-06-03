@@ -1,5 +1,6 @@
 import {
   forwardRef,
+  useCallback,
   useEffect,
   useImperativeHandle,
   useMemo,
@@ -17,6 +18,8 @@ import {
   type EntryMatch,
 } from "../../../shared/transcript-search";
 import { usePlayback } from "./MeetingAudioPlayer";
+import { api } from "../ipc-client";
+import type { TranscriptSidecarDTO } from "../../../shared/ipc";
 
 interface TranscriptEntry {
   speaker: string | null;
@@ -142,16 +145,158 @@ export interface TranscriptViewProps {
   /** Index into the flat match list — the currently "active" match that the
    *  parent is navigating to. Highlighted distinctly. */
   currentMatchIndex?: number | null;
+  /**
+   * Run folder for this transcript. When provided, the speaker
+   * registry is loaded via the transcript-sidecar IPC and the
+   * rename / "set as me" affordances appear next to each speaker
+   * heading. Omit (for legacy / pre-sidecar contexts) to fall back
+   * to read-only rendering.
+   */
+  runFolder?: string;
+  /**
+   * Called after a speaker mutation (rename or set-user) succeeds.
+   * The parent should re-read `transcript.md` and pass the updated
+   * markdown back through `source` so the labels here re-render.
+   */
+  onSidecarChanged?: () => void;
 }
 
 export const TranscriptView = forwardRef<TranscriptViewHandle, TranscriptViewProps>(
   function TranscriptView(
-    { source, combinedAudioAvailable, searchQuery = "", onMatchesChange, currentMatchIndex },
+    {
+      source,
+      combinedAudioAvailable,
+      searchQuery = "",
+      onMatchesChange,
+      currentMatchIndex,
+      runFolder,
+      onSidecarChanged,
+    },
     ref,
   ) {
     const playback = usePlayback();
 
     const groups = useMemo(() => parseTranscriptGroups(source), [source]);
+
+    // Transcript sidecar (transcript.json) — drives the rename + set-as-me
+    // affordances. Loaded once per runFolder change; mutations refresh it
+    // in-place so the renderer state stays consistent with disk.
+    const [sidecar, setSidecar] = useState<TranscriptSidecarDTO | null>(null);
+    useEffect(() => {
+      if (!runFolder) {
+        setSidecar(null);
+        return;
+      }
+      let mounted = true;
+      api.transcriptSidecar.read(runFolder).then((data) => {
+        if (mounted) setSidecar(data);
+      }).catch(() => {
+        // Pre-migration meetings have no sidecar — rename UI hides
+        // itself silently. Not an error to surface.
+        if (mounted) setSidecar(null);
+      });
+      return () => { mounted = false; };
+    }, [runFolder, source]);
+
+    /**
+     * Resolve a display label (from the markdown heading) back to a
+     * stable speakerId via the registry. Used to scope mutations:
+     * the rename UI operates on speakerId, not the mutable label.
+     *
+     * Collisions (two speakers with the same label, rare) resolve to
+     * the first match in registry-insertion order — the rename UI
+     * stays disabled in that case to avoid silently mutating the
+     * wrong entry.
+     */
+    const labelToSpeakerId = useMemo(() => {
+      const map = new Map<string, string[]>();
+      if (!sidecar) return map;
+      for (const [id, entry] of Object.entries(sidecar.speakerRegistry.speakers)) {
+        const list = map.get(entry.label) ?? [];
+        list.push(id);
+        map.set(entry.label, list);
+      }
+      return map;
+    }, [sidecar]);
+
+    const resolveSpeakerId = useCallback(
+      (label: string): { id: string | null; ambiguous: boolean } => {
+        const list = labelToSpeakerId.get(label) ?? [];
+        if (list.length === 0) return { id: null, ambiguous: false };
+        if (list.length > 1) return { id: list[0], ambiguous: true };
+        return { id: list[0], ambiguous: false };
+      },
+      [labelToSpeakerId]
+    );
+
+    const isUserSpeakerLabel = useCallback(
+      (label: string): boolean => {
+        const { id } = resolveSpeakerId(label);
+        if (!id) return false;
+        return sidecar?.speakerRegistry.speakers[id]?.isUser === true;
+      },
+      [resolveSpeakerId, sidecar]
+    );
+
+    const handleRename = useCallback(
+      async (label: string, newLabel: string) => {
+        if (!runFolder) return;
+        const { id, ambiguous } = resolveSpeakerId(label);
+        if (!id || ambiguous) return;
+        if (!newLabel.trim() || newLabel.trim() === label) return;
+        try {
+          const updated = await api.transcriptSidecar.renameSpeaker(
+            runFolder, id, newLabel.trim()
+          );
+          if (updated) setSidecar(updated);
+          onSidecarChanged?.();
+        } catch (err) {
+          console.error("rename speaker failed", err);
+        }
+      },
+      [runFolder, resolveSpeakerId, onSidecarChanged]
+    );
+
+    const handleSetAsUser = useCallback(
+      async (label: string) => {
+        if (!runFolder) return;
+        const { id, ambiguous } = resolveSpeakerId(label);
+        if (!id || ambiguous) return;
+        try {
+          const updated = await api.transcriptSidecar.setUserSpeaker(
+            runFolder, id
+          );
+          if (updated) setSidecar(updated);
+          onSidecarChanged?.();
+        } catch (err) {
+          console.error("set user speaker failed", err);
+        }
+      },
+      [runFolder, resolveSpeakerId, onSidecarChanged]
+    );
+
+    const handleResolveExternalEdit = useCallback(
+      async (mode: "discard" | "accept") => {
+        if (!runFolder) return;
+        try {
+          const updated = await api.transcriptSidecar.resolveExternalEdit(
+            runFolder, mode
+          );
+          if (updated) setSidecar(updated);
+          onSidecarChanged?.();
+        } catch (err) {
+          console.error("resolve external edit failed", err);
+        }
+      },
+      [runFolder, onSidecarChanged]
+    );
+
+    // Pending external edit: the user edited transcript.md outside the
+    // app. While this is set, renames update the registry but the
+    // engine won't re-render the markdown (sticky preservation), so
+    // the rename would appear to "not work" without this banner
+    // explaining why + offering resolution.
+    const hasPendingExternalEdit = sidecar?.externalEditDetectedAt != null;
 
     // Flat timed-entry list used both for search and active-line scanning.
     const flatEntries = useMemo(
@@ -323,6 +468,32 @@ export const TranscriptView = forwardRef<TranscriptViewHandle, TranscriptViewPro
 
     return (
       <div ref={rootRef} data-transcript-root className="relative flex flex-col gap-6">
+        {hasPendingExternalEdit && (
+          <div className="rounded-md border border-[var(--warning)]/30 bg-[var(--warning-muted)] px-4 py-3 text-sm text-[var(--warning-text)]">
+            <p className="font-medium">This transcript was edited outside the app.</p>
+            <p className="mt-1 text-xs">
+              Your edits to <code>transcript.md</code> are preserved — the app
+              won't overwrite them. Speaker renames update the underlying data
+              but won't re-render this file until you resolve the edit.
+            </p>
+            <div className="mt-2 flex gap-2">
+              <button
+                type="button"
+                onClick={() => handleResolveExternalEdit("discard")}
+                className="rounded border border-[var(--border-default)] bg-white px-2 py-1 text-xs hover:bg-[var(--bg-secondary)]"
+              >
+                Discard my edits &amp; re-render
+              </button>
+              <button
+                type="button"
+                onClick={() => handleResolveExternalEdit("accept")}
+                className="rounded border border-[var(--border-default)] bg-white px-2 py-1 text-xs hover:bg-[var(--bg-secondary)]"
+              >
+                Keep my edits
+              </button>
+            </div>
+          </div>
+        )}
         {showFollowPrompt ? (
           <button
             type="button"
@@ -351,11 +522,18 @@ export const TranscriptView = forwardRef<TranscriptViewHandle, TranscriptViewPro
 
             <div className="flex flex-1 flex-col gap-1 min-w-0">
               {group.speaker ? (
-                <div className="flex items-baseline gap-2">
-                  <span className="text-sm font-semibold tracking-tight text-[var(--text-primary)]">
-                    {group.speaker}
-                  </span>
-                </div>
+                <SpeakerHeading
+                  label={group.speaker}
+                  isUser={isUserSpeakerLabel(group.speaker)}
+                  canMutate={
+                    Boolean(runFolder) &&
+                    sidecar !== null &&
+                    !resolveSpeakerId(group.speaker).ambiguous &&
+                    resolveSpeakerId(group.speaker).id !== null
+                  }
+                  onRename={(newLabel) => handleRename(group.speaker!, newLabel)}
+                  onSetAsUser={() => handleSetAsUser(group.speaker!)}
+                />
               ) : null}
 
               <div className="flex flex-col gap-1.5 text-base leading-relaxed text-[var(--text-primary)]">
@@ -498,6 +676,120 @@ function TranscriptLine({
       className={lineClasses}
     >
       {content}
+    </div>
+  );
+}
+
+/**
+ * Inline-editable speaker heading. Displays the label, exposes
+ * rename + "set as me" affordances on hover when `canMutate` is true.
+ *
+ * Design choices:
+ * - Affordances are hover-revealed (not always visible) to avoid
+ *   noise on the long heading list. Per the UI preferences in memory:
+ *   typography + color, not boxes/chips/badges.
+ * - The "set as me" link replaces itself with a small "you" indicator
+ *   when isUser is already true on this speaker. No undo button —
+ *   re-clicking another speaker's "set as me" moves the flag.
+ * - Rename uses native textInput inside a borderless single-line span
+ *   so it inherits the heading's typography; Enter / blur commits,
+ *   Escape cancels.
+ * - When `canMutate` is false (pre-migration meeting, no sidecar,
+ *   ambiguous label, no runFolder), the heading renders read-only —
+ *   no rename input, no "set as me" link. Avoids "interactive but
+ *   broken" states.
+ */
+function SpeakerHeading({
+  label,
+  isUser,
+  canMutate,
+  onRename,
+  onSetAsUser,
+}: {
+  label: string;
+  isUser: boolean;
+  canMutate: boolean;
+  onRename: (newLabel: string) => void;
+  onSetAsUser: () => void;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(label);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (editing) {
+      setDraft(label);
+      // Focus + select-all on the input on entry. requestAnimationFrame
+      // lets the focus survive React's re-render dispatch order.
+      requestAnimationFrame(() => {
+        inputRef.current?.focus();
+        inputRef.current?.select();
+      });
+    }
+  }, [editing, label]);
+
+  const commit = () => {
+    setEditing(false);
+    const trimmed = draft.trim();
+    if (trimmed && trimmed !== label) onRename(trimmed);
+  };
+
+  if (!canMutate) {
+    return (
+      <div className="flex items-baseline gap-2">
+        <span className="text-sm font-semibold tracking-tight text-[var(--text-primary)]">
+          {label}
+        </span>
+        {isUser && (
+          <span className="text-xs font-medium text-[var(--text-tertiary)]">you</span>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div className="group flex items-baseline gap-2">
+      {editing ? (
+        <input
+          ref={inputRef}
+          type="text"
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onBlur={commit}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              commit();
+            } else if (e.key === "Escape") {
+              setEditing(false);
+              setDraft(label);
+            }
+          }}
+          className="bg-transparent text-sm font-semibold tracking-tight text-[var(--text-primary)] outline-none border-b border-[var(--border-default)] focus:border-[var(--text-primary)] min-w-[4rem] max-w-[16rem]"
+          maxLength={80}
+        />
+      ) : (
+        <button
+          type="button"
+          onClick={() => setEditing(true)}
+          className="text-sm font-semibold tracking-tight text-[var(--text-primary)] hover:underline decoration-dotted underline-offset-4"
+          title="Rename speaker"
+        >
+          {label}
+        </button>
+      )}
+
+      {isUser ? (
+        <span className="text-xs font-medium text-[var(--text-tertiary)]">you</span>
+      ) : (
+        <button
+          type="button"
+          onClick={onSetAsUser}
+          className="text-xs text-[var(--text-tertiary)] opacity-0 group-hover:opacity-100 transition-opacity hover:text-[var(--text-secondary)] underline decoration-dotted"
+        >
+          set as me
+        </button>
+      )}
     </div>
   );
 }

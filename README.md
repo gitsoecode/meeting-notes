@@ -19,9 +19,16 @@ locations:
 
 - **ffmpeg / ffprobe** — native arm64 build from osxexperts.net for Apple
   Silicon (GPL, ad-hoc signed), or LGPL static build from evermeet.cx
-  for Intel Macs. The wizard picks per host arch.
-- **Python** — CPython 3.12.13 from python-build-standalone (Parakeet
-  auto-chain only).
+  for Intel Macs. The wizard picks per host arch. (Bundling these
+  directly into the app is planned — see [`docs/plans/parakeet-fluid-migration-handoff.md`](docs/plans/parakeet-fluid-migration-handoff.md) — gated on a license-build choice. Once bundled, this step disappears.)
+- **Parakeet (local transcription)** — bundled `parakeet-fluid` Swift
+  helper (FluidAudio CoreML). The wizard's install step only fetches
+  the model weights (Parakeet TDT v3 + offline diarization, ~700 MB
+  total) into FluidAudio's shared cache at
+  `~/Library/Application Support/FluidAudio/Models/`. If you have
+  another FluidAudio-based app installed (Voice Ink, Spokenly, etc.),
+  the cache is shared — Gistlist won't redownload models the other app
+  already pulled. Apple Silicon only; macOS 14+.
 - **Ollama** — universal tarball from the Ollama GitHub release.
 - **Embedding model** — pulled via Ollama if the user opts into semantic
   search (Claude Desktop / MCP integration).
@@ -33,22 +40,26 @@ prompts the OS when the user clicks Test/Grant — never on mount. The
 Dependencies step is a single chain-install loading-screen: missing
 deps appear as a vertical checklist with size estimates, and a single
 "Install all (~X MB)" button kicks off a sequential install of every
-missing item in dependency order (ffmpeg → Parakeet → Ollama → embed
-model → local LLM). The active row shows inline progress (bytes / MB/s
-/ ETA when known, percent otherwise); failures halt the chain on the
-failed row with a Retry that resumes from there; Cancel triggers a
-graceful break (it aborts Parakeet directly, lets others finish then
-stops). Already-installed deps render as Ready and the chain skips
-them. A collapsed Activity log under the checklist exposes the raw
-install stream when needed.
+missing item in dependency order (ffmpeg → Parakeet models → Ollama →
+embed model → local LLM). The active row shows inline progress (bytes /
+MB/s / ETA when known, percent otherwise); failures halt the chain on
+the failed row with a Retry that resumes from there; Cancel triggers a
+graceful break. Already-installed deps render as Ready and the chain
+skips them. A collapsed Activity log under the checklist exposes the
+raw install stream when needed.
 
 For contributor work where you want to run the engine outside the wizard
-(CLI, headless tests), system-PATH `ffmpeg` and `python3.12` still work
-as fallbacks — they're not required to develop the app itself.
+(CLI, headless tests), system-PATH `ffmpeg` still works as a fallback.
+The CLI's `gistlist setup-asr` command requires either
+`PARAKEET_FLUID_BINARY` pointing at the helper or a copy at
+`~/.gistlist/bin/parakeet-fluid` (the easiest way to get one is to
+install the desktop app and copy from `Gistlist.app/Contents/Resources/bin/`).
 
-The Parakeet ASR path is **Apple Silicon only** (it depends on MLX). On
-Intel Macs the wizard hides the Parakeet option and steers users to
-OpenAI cloud transcription.
+The Parakeet ASR path is **Apple Silicon only** and **macOS 14+**
+(FluidAudio targets the Apple Neural Engine and ships CoreML model
+bundles). On Intel Macs the wizard hides the Parakeet option and
+steers users to OpenAI cloud transcription. macOS 13 and earlier are
+blocked at install time via `LSMinimumSystemVersion`.
 
 ---
 
