@@ -43,6 +43,22 @@ export interface ParakeetMlxConfig {
   model: string;
 }
 
+/**
+ * Config for the new `parakeet-fluid` Swift helper (FluidAudio-backed).
+ * Replaces `ParakeetMlxConfig` going forward — the model identifiers
+ * are pinned inside the helper itself, so there's no `model` field
+ * here. Just the path to the bundled binary.
+ *
+ * The Electron app sets `binary_path` at startup via the resolver in
+ * `packages/app/main/parakeet-fluid-binary.ts` (which knows about
+ * Electron's `process.resourcesPath`). The CLI / non-Electron consumers
+ * fall back to `PARAKEET_FLUID_BINARY` env var or a search of
+ * `~/.gistlist/bin/`.
+ */
+export interface ParakeetFluidConfig {
+  binary_path: string;
+}
+
 export interface ClaudeConfig {
   model: string;
 }
@@ -89,7 +105,7 @@ export interface AppConfig {
    */
   user_name: string;
   obsidian_integration: ObsidianIntegrationConfig;
-  asr_provider: "whisper-local" | "openai" | "parakeet-mlx";
+  asr_provider: "whisper-local" | "openai" | "parakeet-mlx" | "parakeet-fluid";
   /**
    * Default LLM provider for prompts that don't specify their own model.
    * Per-prompt frontmatter can still override this on a call-by-call basis,
@@ -99,6 +115,7 @@ export interface AppConfig {
   llm_provider: "claude" | "openai" | "ollama";
   whisper_local: WhisperLocalConfig;
   parakeet_mlx: ParakeetMlxConfig;
+  parakeet_fluid: ParakeetFluidConfig;
   claude: ClaudeConfig;
   openai: OpenAIConfig;
   ollama: OllamaConfig;
@@ -139,7 +156,10 @@ const DEFAULT_CONFIG: AppConfig = {
   obsidian_integration: {
     enabled: false,
   },
-  asr_provider: "parakeet-mlx",
+  // FluidAudio is the only local ASR path going forward. Existing
+  // users on "parakeet-mlx" get auto-migrated at startup by
+  // runMigrationCheckOnStartup() in app/main/parakeet-fluid-migration.ts.
+  asr_provider: "parakeet-fluid",
   llm_provider: "claude",
   whisper_local: {
     binary_path: "whisper-cli",
@@ -148,6 +168,14 @@ const DEFAULT_CONFIG: AppConfig = {
   parakeet_mlx: {
     binary_path: path.join(os.homedir(), ".gistlist", "parakeet-venv", "bin", "mlx_audio.stt.generate"),
     model: "mlx-community/parakeet-tdt-0.6b-v2",
+  },
+  parakeet_fluid: {
+    // Placeholder — the Electron app overwrites this at startup with the
+    // bundled binary path resolved via process.resourcesPath. The CLI /
+    // tests / non-Electron consumers fall back to PARAKEET_FLUID_BINARY
+    // env var or ~/.gistlist/bin/parakeet-fluid via
+    // `resolveParakeetFluidBinaryFromEnv` in adapters/asr/parakeet-fluid.ts.
+    binary_path: "",
   },
   claude: {
     model: "claude-sonnet-4-6",
@@ -251,6 +279,7 @@ export function loadConfig(): AppConfig {
     },
     whisper_local: { ...DEFAULT_CONFIG.whisper_local, ...migrated.whisper_local },
     parakeet_mlx: { ...DEFAULT_CONFIG.parakeet_mlx, ...migrated.parakeet_mlx },
+    parakeet_fluid: { ...DEFAULT_CONFIG.parakeet_fluid, ...migrated.parakeet_fluid },
     claude: { ...DEFAULT_CONFIG.claude, ...migrated.claude },
     ollama: { ...DEFAULT_CONFIG.ollama, ...migrated.ollama },
     recording: { ...DEFAULT_CONFIG.recording, ...migrated.recording },

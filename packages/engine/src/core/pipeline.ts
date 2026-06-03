@@ -72,6 +72,15 @@ export interface PipelineInput {
   meExcerpts: string;
   /** Just the "others"-labeled segments, joined */
   othersExcerpts: string;
+  /**
+   * Multi-speaker inventory string for the LLM. Lists every speaker
+   * detected in this meeting (by display label resolved via the
+   * speaker registry) and marks which one — if any — has been
+   * identified as the user. Used by prompts that need to handle
+   * diarized multi-speaker recordings without assuming "Me" / "Other".
+   * Available as `{{all_speakers}}` in templates.
+   */
+  allSpeakers?: string;
   /** Prep notes written before the meeting (from prep.md). */
   prepNotes?: string;
   /** Text content extracted from attached documents, concatenated. */
@@ -452,6 +461,7 @@ export function renderPromptTemplate(template: string, input: PipelineInput): st
     notes: input.manualNotes,
     me_excerpts: input.meExcerpts,
     others_excerpts: input.othersExcerpts,
+    all_speakers: input.allSpeakers ?? "",
     prep_notes: input.prepNotes ?? "",
     attachment_context: input.attachmentContext ?? "",
     // 3rd-person fallback (not "you") because the prompt addresses the

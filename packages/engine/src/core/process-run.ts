@@ -61,11 +61,15 @@ import {
   formatTranscriptMarkdown,
   buildTranscriptForLlm,
   buildSpeakerExcerpts,
+  buildSpeakerExcerptsByRegistry,
+  buildSpeakerInventory,
   dedupOverlappingSpeakers,
   findDuplicateSpeakerSegments,
   applyOthersOffset,
 } from "./transcript.js";
+import { synthesizeRegistryFromSegments } from "../adapters/asr/provider.js";
 import { writeMarkdownFile } from "./markdown.js";
+import { writeTranscriptSidecar } from "./transcript-sidecar.js";
 import type { Logger } from "../logging/logger.js";
 import { throwIfAborted } from "./abort.js";
 
@@ -76,12 +80,61 @@ export async function createAsrProvider(config: AppConfig): Promise<AsrProvider>
     return new OpenAIWhisperProvider(apiKey);
   }
 
+  if (config.asr_provider === "parakeet-fluid") {
+    const { ParakeetFluidProvider, resolveParakeetFluidBinaryFromEnv } = await import(
+      "../adapters/asr/parakeet-fluid.js"
+    );
+    const { getParakeetFluidBinaryPath } = await import("./parakeet-fluid-path.js");
+    // Resolution order (first hit wins):
+    //   1. Host-injected path (Electron app calls setParakeetFluidBinaryPath
+    //      at startup with the bundled resources/bin/parakeet-fluid).
+    //   2. config.parakeet_fluid.binary_path (lets CLI users set it
+    //      explicitly in ~/.gistlist/config.yaml).
+    //   3. PARAKEET_FLUID_BINARY env var or ~/.gistlist/bin/parakeet-fluid
+    //      (CLI / test fallback via resolveParakeetFluidBinaryFromEnv).
+    const binaryPath =
+      getParakeetFluidBinaryPath() ||
+      config.parakeet_fluid.binary_path?.trim() ||
+      resolveParakeetFluidBinaryFromEnv() ||
+      "";
+    if (!binaryPath) {
+      throw new Error(
+        "parakeet-fluid binary not found. The Electron app should call " +
+        "setParakeetFluidBinaryPath() at startup; CLI / non-Electron " +
+        "consumers can set the PARAKEET_FLUID_BINARY environment variable " +
+        "or drop a binary at ~/.gistlist/bin/parakeet-fluid."
+      );
+    }
+    return new ParakeetFluidProvider({ binaryPath });
+  }
+
   if (config.asr_provider === "parakeet-mlx") {
-    const { ParakeetMlxProvider } = await import("../adapters/asr/parakeet.js");
-    return new ParakeetMlxProvider({
-      binaryPath: config.parakeet_mlx.binary_path,
-      model: config.parakeet_mlx.model,
-    });
+    // The old Python+mlx-audio path was removed in the FluidAudio
+    // migration (Task #12). Users with a stored `asr_provider:
+    // parakeet-mlx` should have been auto-migrated at startup by
+    // runMigrationCheckOnStartup() — if we still see it here, the
+    // migration check hasn't run yet (e.g. CLI consumer that bypasses
+    // the Electron startup), so route to parakeet-fluid implicitly.
+    // The wizard / repair flow will commit the config change on next
+    // startup.
+    const { ParakeetFluidProvider, resolveParakeetFluidBinaryFromEnv } = await import(
+      "../adapters/asr/parakeet-fluid.js"
+    );
+    const { getParakeetFluidBinaryPath } = await import("./parakeet-fluid-path.js");
+    const binaryPath =
+      getParakeetFluidBinaryPath() ||
+      config.parakeet_fluid.binary_path?.trim() ||
+      resolveParakeetFluidBinaryFromEnv() ||
+      "";
+    if (!binaryPath) {
+      throw new Error(
+        "Stored asr_provider 'parakeet-mlx' is no longer supported. The new " +
+        "parakeet-fluid helper isn't available either; install it via " +
+        "PARAKEET_FLUID_BINARY env var or drop a binary at " +
+        "~/.gistlist/bin/parakeet-fluid."
+      );
+    }
+    return new ParakeetFluidProvider({ binaryPath });
   }
 
   const { WhisperLocalProvider } = await import("../adapters/asr/whisper-local.js");
@@ -1346,18 +1399,27 @@ export async function processRun(opts: ProcessRunOptions): Promise<{
     throw err;
   }
 
-  // Write transcript.md
-  writeMarkdownFile(
-    path.join(runFolder, "transcript.md"),
-    {
-      type: "meeting-transcript",
-      provider: transcriptResult.provider,
-      segments: transcriptResult.segments.length,
-      transcription_duration_ms: transcriptResult.durationMs,
-      generated_at: new Date().toISOString(),
-    },
-    formatTranscriptMarkdown(transcriptResult)
-  );
+  // Write transcript.md (the user-facing artifact) AND transcript.json
+  // (the canonical sidecar — segments + registry + external-edit hash).
+  //
+  // The sidecar writer handles both files atomically: it always
+  // writes transcript.json, and only overwrites transcript.md when
+  // the on-disk hash matches what we last wrote (or no prior hash
+  // exists — first write). External edits are preserved with their
+  // hash recorded as the new baseline; the returned `markdownWritten`
+  // is false in that case and the run logger surfaces a notice.
+  //
+  // The legacy `writeMarkdownFile` frontmatter call was dropped here
+  // because the sidecar carries the same metadata in structured form
+  // (provider, segment count, duration, generated_at) — the markdown
+  // file is now a derived render with no frontmatter. Downstream
+  // consumers that need metadata read it from transcript.json instead.
+  const sidecarResult = writeTranscriptSidecar(runFolder, transcriptResult);
+  if (!sidecarResult.markdownWritten && sidecarResult.reason === "external-edit") {
+    logger.info(
+      "transcript.md was edited externally (vault hash mismatch); preserved user edits and skipped re-render."
+    );
+  }
   onProgress?.({
     type: "output-complete",
     promptOutputId: transcriptStep.promptOutputId,
@@ -1493,12 +1555,46 @@ export async function processRun(opts: ProcessRunOptions): Promise<{
   }
 
   const input: PipelineInput = {
-    transcript: buildTranscriptForLlm(transcriptResult),
+    transcript: buildTranscriptForLlm(
+      transcriptResult,
+      synthesizeRegistryFromSegments(transcriptResult.segments)
+    ),
     manualNotes,
     title,
     date,
-    meExcerpts: buildSpeakerExcerpts(transcriptResult, "me"),
-    othersExcerpts: buildSpeakerExcerpts(transcriptResult, "others"),
+    // Registry-aware excerpts. Single source of truth: the speaker
+    // registry's `isUser` flag.
+    //
+    // CRITICAL: do NOT fall back to the legacy "me" excerpts when
+    // the registry has no isUser entry. That fallback was a
+    // split-brain bug — it asserted "Me said X" to the LLM for
+    // meetings where no speaker was actually identified as the
+    // user (multi-speaker mic, imported audio). The correct
+    // behavior is to leave `meExcerpts` EMPTY and rely on
+    // `allSpeakers` to give the LLM the explicit "no user
+    // identified" inventory.
+    //
+    // For the common one-mic-speaker case, `synthesizeRegistryFromSegments`
+    // already auto-assigns `isUser: true` to the lone mic speaker
+    // (whether `mic_default` or `mic_spk_1`), so this branch produces
+    // the expected user-attributed excerpts without any fallback.
+    meExcerpts: (() => {
+      const registry = synthesizeRegistryFromSegments(transcriptResult.segments);
+      return buildSpeakerExcerptsByRegistry(transcriptResult, registry, true);
+    })(),
+    othersExcerpts: (() => {
+      const registry = synthesizeRegistryFromSegments(transcriptResult.segments);
+      return buildSpeakerExcerptsByRegistry(transcriptResult, registry, false);
+    })(),
+    // Multi-speaker inventory string. Prompt templates can opt into
+    // injecting this via {{all_speakers}} — it gives the LLM the
+    // explicit "no user identified" context when meExcerpts is
+    // empty, so the model doesn't assume the user was absent.
+    allSpeakers: buildSpeakerInventory(
+      transcriptResult,
+      synthesizeRegistryFromSegments(transcriptResult.segments),
+      config.user_name
+    ),
     prepNotes,
     attachmentContext,
     userName: config.user_name,

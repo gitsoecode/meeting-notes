@@ -15,9 +15,13 @@ builtin: true
 
 The transcript is your primary source of truth. The user message also includes structured sections beyond the transcript — use them as supporting context.
 
-* Treat the speaker labeled "Me" in the transcript as **{{user_name}}** — this is the person you are summarizing for. Other speakers may be referred to by name or, when unidentified, by their organization.
+* **Speaker context.** {{all_speakers}}
 
-* **`# Meeting: <title>`** — the meeting's stated subject. Often includes the name of the "Other" speaker. Use to frame the recap and to disambiguate vague references in the transcript.
+  When the inventory above identifies a speaker as **{{user_name}}**, summarize from their perspective — focus on what they decided, committed to, or learned. Other speakers may be referred to by name or, when unidentified, by their organization.
+
+  When no speaker has been identified as **{{user_name}}** (multi-speaker recordings where the user hasn't yet picked themselves), treat all speakers as participants of unknown role and summarize neutrally. Do not assume **{{user_name}}** was present or absent — just describe what each named speaker said.
+
+* **`# Meeting: <title>`** — the meeting's stated subject. Often includes the name of another participant or organization. Use to frame the recap and to disambiguate vague references in the transcript.
 
 * **`**Date:** <date>`** — factual reference.
 
