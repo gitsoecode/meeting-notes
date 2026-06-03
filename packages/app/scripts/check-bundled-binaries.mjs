@@ -32,6 +32,18 @@ const requiredBinaries = [
       "The native microphone capture helper is built from packages/app/native/mic-capture.swift. Run `npm run build:mic-capture` (or a full `npm run build`) before packaging. Without it the engine falls back to ffmpeg's AVFoundation demuxer, which drops ~10–12% of samples on USB mics.",
   },
   {
+    name: "parakeet-fluid",
+    file: path.join(appRoot, "resources", "bin", "parakeet-fluid"),
+    // The Swift helper must be arm64 — FluidAudio is Apple-Silicon-only.
+    // Validate the actual Mach-O arch so a stale/wrong binary doesn't
+    // sneak through. The build script skips on non-arm64 hosts, so
+    // packaging *must* happen on an arm64 host until distribution adds
+    // a hosted-ASR fallback for Intel users.
+    expectMachOArch: "arm64",
+    setup:
+      "The Swift CLI that wraps FluidAudio's Parakeet ASR + diarization is built from packages/parakeet-fluid/ (SwiftPM package). Run `npm run build:parakeet-fluid` (or a full `npm run build`) before packaging. Apple Silicon only — packaging must run on an arm64 host. The build script will skip on non-arm64 hosts (no binary produced); this check then fails with this message rather than producing a broken bundle.",
+  },
+  {
     name: "mcp-server bundle",
     file: path.join(repoRoot, "packages", "mcp-server", "dist", "packaged", "server.js"),
     setup:
@@ -58,6 +70,38 @@ const requiredBinaries = [
 
 const missing = [];
 
+/**
+ * Best-effort check: does `filePath` contain a Mach-O slice for the
+ * requested arch? Returns:
+ *   - true  → expected arch is present (pure-arch binary or universal containing it)
+ *   - false → file is Mach-O but doesn't contain the expected arch
+ *   - null  → couldn't probe (non-darwin host, file missing, file(1) errored)
+ *
+ * Used to catch a stale wrong-arch binary sneaking into the bundle.
+ * A universal binary (arm64 + x86_64) satisfies *either* arm64 *or*
+ * x86_64 expectations — we don't want to flag a universal binary as
+ * a mismatch when one slice matches.
+ */
+function machOContainsArch(filePath, expectedArch) {
+  if (process.platform !== "darwin") return null;
+  try {
+    const out = spawnSync("file", ["-b", filePath], { encoding: "utf8" });
+    if (out.status !== 0) return null;
+    const desc = out.stdout || "";
+    // file(1)'s output for pure-arch:
+    //   "Mach-O 64-bit executable arm64"
+    // for universal:
+    //   "Mach-O universal binary with 2 architectures: [arm64:Mach-O 64-bit executable arm64] [x86_64:Mach-O 64-bit executable x86_64]"
+    // Either way, the arch token appears in the description. Anchoring on
+    // word boundaries avoids spurious matches inside paths or filenames.
+    const tokenPattern = new RegExp(`\\b${expectedArch}\\b`);
+    if (!/Mach-O/.test(desc)) return null;
+    return tokenPattern.test(desc);
+  } catch {
+    return null;
+  }
+}
+
 for (const binary of requiredBinaries) {
   try {
     // Executables need X_OK; data files (entitlements plist, server.js bundle,
@@ -70,6 +114,30 @@ for (const binary of requiredBinaries) {
     fs.accessSync(binary.file, mode);
   } catch {
     missing.push(binary);
+    continue;
+  }
+
+  // Arch validation for binaries that declare an expected Mach-O arch.
+  // Catches stale binaries left over from a previous host (e.g. someone
+  // built parakeet-fluid on Apple Silicon, then ran packaging on an
+  // x64 host with a cached resources/bin/ on disk).
+  if (binary.expectMachOArch) {
+    const contains = machOContainsArch(binary.file, binary.expectMachOArch);
+    if (contains === false) {
+      missing.push({
+        name: `${binary.name} (arch mismatch)`,
+        file: binary.file,
+        setup:
+          `Binary at ${binary.file} does not contain expected Mach-O arch '${binary.expectMachOArch}'. ` +
+          `Delete the stale binary and re-run \`npm run build\` on a host whose arch matches the expected arch. ` +
+          `Original setup notes: ${binary.setup}`,
+      });
+    }
+    // contains === null means we couldn't probe (non-darwin host or
+    // file(1) errored). On macOS that's unexpected; on Linux CI we
+    // skip the arch check entirely and rely on the existing file
+    // presence check, which is fine — the actual packaging only ever
+    // runs on darwin.
   }
 }
 

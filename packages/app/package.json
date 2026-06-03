@@ -8,12 +8,13 @@
   "main": "dist/main/index.js",
   "scripts": {
     "rebuild:native": "electron-rebuild -f -w better-sqlite3 && npm run patch:audiotee",
-    "build": "npm run build:main && npm run build:preload && npm run build:renderer && npm run build:assets && npm run build:mic-capture",
+    "build": "npm run build:main && npm run build:preload && npm run build:renderer && npm run build:assets && npm run build:mic-capture && npm run build:parakeet-fluid",
     "build:assets": "npm run build:icons && npm run build:dmg-bg && node -e \"require('fs').cpSync('assets','dist/assets',{recursive:true});\"",
     "build:icons": "/usr/bin/python3 scripts/generate-icons.py",
     "build:dmg-bg": "node scripts/build-dmg-background.mjs",
     "build:main": "node scripts/write-build-flags.mjs && tsc -p tsconfig.main.json",
     "build:mic-capture": "node scripts/build-mic-capture.mjs",
+    "build:parakeet-fluid": "node scripts/build-parakeet-fluid.mjs",
     "build:preload": "tsc -p tsconfig.preload.json && node -e \"require('fs').writeFileSync('dist/preload/package.json','{\\\"type\\\":\\\"commonjs\\\"}\\n')\"",
     "build:renderer": "vite build",
     "check:bundle": "node scripts/check-bundled-binaries.mjs",
@@ -31,7 +32,7 @@
     "test:e2e:focus": "playwright test --timeout=8000 --workers=4 --reporter=line --project=desktop",
     "capture:marketing": "npm run build:renderer && node scripts/build-og-image.mjs && playwright test --config=playwright.marketing.config.ts",
     "capture:docs": "npm run build:renderer && playwright test --config=playwright.docs.config.ts",
-    "dev": "npm run patch:audiotee && npm run build:mic-capture && npm run build:assets && concurrently -k -r \"npm run dev:main\" \"npm run dev:preload\" \"npm run dev:renderer\" \"npm run start:electron\"",
+    "dev": "npm run patch:audiotee && npm run build:mic-capture && npm run build:parakeet-fluid && npm run build:assets && concurrently -k -r \"npm run dev:main\" \"npm run dev:preload\" \"npm run dev:renderer\" \"npm run start:electron\"",
     "dev:main": "node scripts/write-build-flags.mjs && tsc -p tsconfig.main.json --watch --preserveWatchOutput",
     "dev:preload": "tsc -p tsconfig.preload.json --watch --preserveWatchOutput",
     "dev:renderer": "vite",
@@ -164,7 +165,8 @@
       ],
       "extendInfo": {
         "NSMicrophoneUsageDescription": "Gistlist uses your microphone to capture your voice during meetings for local transcription.",
-        "NSAudioCaptureUsageDescription": "Gistlist captures system audio so the other participants in your meeting can be transcribed."
+        "NSAudioCaptureUsageDescription": "Gistlist captures system audio so the other participants in your meeting can be transcribed.",
+        "LSMinimumSystemVersion": "14.0"
       },
       "extraFiles": [
         {
