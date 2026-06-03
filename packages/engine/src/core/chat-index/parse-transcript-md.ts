@@ -1,4 +1,11 @@
-import type { TranscriptSegment } from "../../adapters/asr/provider.js";
+import type {
+  TranscriptSegment,
+  TranscriptSource,
+} from "../../adapters/asr/provider.js";
+import {
+  defaultSpeakerIdForSource,
+  legacySpeakerToSource,
+} from "../../adapters/asr/provider.js";
 
 /**
  * Parse a `transcript.md` file written by `formatTranscriptMarkdown` back into
@@ -16,6 +23,12 @@ import type { TranscriptSegment } from "../../adapters/asr/provider.js";
  *   ### Others
  *
  *   `01:30` reply
+ *
+ * This function is the **backward-compat reader** for pre-FluidAudio
+ * meetings: their on-disk shape is markdown only (no transcript.json
+ * sidecar). Every segment gets a synthesized `source` + `speakerId`
+ * derived from the legacy heading so the new in-memory shape is
+ * uniform regardless of write era.
  */
 export function parseTranscriptMarkdown(md: string): TranscriptSegment[] {
   const lines = md.split("\n");
@@ -39,10 +52,15 @@ export function parseTranscriptMarkdown(md: string): TranscriptSegment[] {
     const text = tsMatch[2].trim();
     if (!text) continue;
 
+    const source: TranscriptSource = legacySpeakerToSource(currentSpeaker);
+    const speakerId = defaultSpeakerIdForSource(source);
+
     segments.push({
       start_ms: startMs,
       end_ms: startMs, // end will be patched below using next segment's start
       text,
+      source,
+      speakerId,
       speaker: currentSpeaker,
     });
   }

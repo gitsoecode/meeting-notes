@@ -78,13 +78,13 @@ test("migrateFlatLayoutToSegment: avoids clobbering an existing segment dir", ()
 
 test("mergeTranscripts: sums durationMs across inputs (was max before segment support)", () => {
   const a = {
-    segments: [{ start_ms: 0, end_ms: 1000, text: "a", speaker: "me" }],
+    segments: [{ start_ms: 0, end_ms: 1000, text: "a", source: "mic", speakerId: "mic_default", speaker: "me" }],
     fullText: "a",
     provider: "parakeet",
     durationMs: 5000,
   };
   const b = {
-    segments: [{ start_ms: 2000, end_ms: 3000, text: "b", speaker: "others" }],
+    segments: [{ start_ms: 2000, end_ms: 3000, text: "b", source: "system", speakerId: "sys_default", speaker: "others" }],
     fullText: "b",
     provider: "parakeet",
     durationMs: 8000,

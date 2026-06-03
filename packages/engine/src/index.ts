@@ -104,8 +104,6 @@ export {
 
 export { openInObsidian } from "./core/obsidian.js";
 
-export { setupAsr } from "./core/setup-asr.js";
-
 export { setupLlm, checkOllama, normalizeLocalModelId, type SetupLlmOptions } from "./core/setup-llm.js";
 export { unloadOllamaModels, type PullProgress } from "./adapters/llm/ollama.js";
 
@@ -117,6 +115,21 @@ export { FfmpegRecorder, pickPhysicalMic } from "./adapters/recording/ffmpeg.js"
 export { setFfmpegPath, getFfmpegPath } from "./core/ffmpeg-path.js";
 export { setFfprobePath, getFfprobePath } from "./core/ffprobe-path.js";
 export { setPythonPath, getPythonPath } from "./core/python-path.js";
+export {
+  setParakeetFluidBinaryPath,
+  getParakeetFluidBinaryPath,
+} from "./core/parakeet-fluid-path.js";
+export { setParakeetFluidOnFirstSuccess } from "./adapters/asr/parakeet-fluid.js";
+export {
+  writeTranscriptSidecar,
+  readTranscriptSidecar,
+  regenerateMarkdownFromSidecar,
+  resolveExternalEdit,
+  renameSpeaker,
+  setUserSpeaker,
+  type TranscriptSidecar,
+  type WriteTranscriptResult,
+} from "./core/transcript-sidecar.js";
 export { startAudioTeeCapture, recoverRawFile, type AudioTeeSession } from "./adapters/recording/audiotee-recorder.js";
 export type {
   Recorder,

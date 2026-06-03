@@ -1,4 +1,8 @@
-import type { TranscriptResult, TranscriptSegment } from "../adapters/asr/provider.js";
+import type {
+  MeetingSpeakerRegistry,
+  TranscriptResult,
+  TranscriptSegment,
+} from "../adapters/asr/provider.js";
 
 export interface DuplicateSpeakerCandidate {
   me: TranscriptSegment;
@@ -63,7 +67,20 @@ export function findDuplicateSpeakerSegments(
   const containmentMinRatio = opts?.containmentMinRatio ?? 0.55;
   const tokenOverlapThreshold = opts?.tokenOverlapThreshold ?? 0.74;
 
-  const othersSegments = result.segments.filter((s) => s.speaker === "others");
+  // Filter by *source* (capture track), not by the deprecated `speaker`
+  // enum. This is the substance of Task #10: with FluidAudio diarization
+  // a single mic track can contain multiple diarized speakers (Speaker
+  // A, Speaker B, ...) and a single system track can contain N separated
+  // remote participants. None of those changes the AEC-bleed pattern:
+  // mic re-captures audio that played out of the speakers, so the bleed
+  // pairs are always (mic-source segment, system-source segment) — the
+  // diarization identity is irrelevant.
+  //
+  // For pre-migration segments loaded from old transcript.md, the
+  // backward-compat reader in parse-transcript-md.ts synthesizes
+  // source = "mic" / "system" / "import" from the legacy heading, so
+  // this branch works uniformly across old and new data.
+  const othersSegments = result.segments.filter((s) => s.source === "system");
   if (othersSegments.length === 0) return [];
 
   // Precompute a normalized version of each others segment so we can also
@@ -73,7 +90,7 @@ export function findDuplicateSpeakerSegments(
   const candidates: DuplicateSpeakerCandidate[] = [];
 
   for (const seg of result.segments) {
-    if (seg.speaker !== "me") {
+    if (seg.source !== "mic") {
       continue;
     }
     const normMe = normalizeText(seg.text);
@@ -232,23 +249,46 @@ export function applyOthersOffset(
   return out;
 }
 
-export function formatTranscriptMarkdown(result: TranscriptResult): string {
+/**
+ * Render the transcript as markdown.
+ *
+ * When `registry` is provided, speaker headings come from the
+ * registry's `label` field (so renames written via the registry get
+ * picked up on re-render — that's the whole point of the
+ * source+speakerId+registry split). When `registry` is omitted,
+ * falls back to the legacy `Me`/`Others`/`Unknown` enum derived from
+ * the segment's deprecated `speaker` field. Once all callers pass a
+ * registry the fallback path can go away with the legacy field.
+ *
+ * Headings change on speakerId boundary (not on label change), so a
+ * mid-transcript rename that produces the same label for two
+ * adjacent diarized speakers still groups them under one heading.
+ */
+export function formatTranscriptMarkdown(
+  result: TranscriptResult,
+  registry?: MeetingSpeakerRegistry | null
+): string {
   if (result.segments.length === 0) {
     return result.fullText || "(empty transcript)";
   }
 
   const lines: string[] = [];
-  let currentSpeaker: string | null = null;
+  let currentHeading: string | null = null;
+  let currentSpeakerId: string | null = null;
 
   for (const seg of result.segments) {
     const timestamp = formatTimestamp(seg.start_ms);
+    const heading = resolveSpeakerHeading(seg, registry);
 
-    if (seg.speaker !== currentSpeaker && seg.speaker !== "unknown") {
-      // Add speaker header when speaker changes
+    // Use speakerId for change detection so renames-to-same-label don't
+    // double-up headings. Skip headings for the "unknown / no header"
+    // case (returned as null from resolveSpeakerHeading).
+    if (seg.speakerId !== currentSpeakerId && heading !== null) {
       if (lines.length > 0) lines.push("");
-      lines.push(`### ${seg.speaker === "me" ? "Me" : "Others"}`);
+      lines.push(`### ${heading}`);
       lines.push("");
-      currentSpeaker = seg.speaker;
+      currentHeading = heading;
+      currentSpeakerId = seg.speakerId;
     }
 
     // Each segment is its own paragraph so the renderer breaks between
@@ -257,7 +297,36 @@ export function formatTranscriptMarkdown(result: TranscriptResult): string {
     lines.push("");
   }
 
+  // Avoid unused-var warning while preserving the intent that
+  // currentHeading is the last-rendered heading for future debug logs.
+  void currentHeading;
+
   return lines.join("\n").trim();
+}
+
+/**
+ * Resolve the heading to render for a segment. Returns `null` when no
+ * heading should be emitted (legacy "unknown" speaker behavior).
+ *
+ * Resolution order:
+ *   1. Registry entry's `label` for the segment's speakerId.
+ *   2. Legacy `speaker` enum: "me" → "Me", "others" → "Others",
+ *      "unknown" → null (no heading).
+ *   3. Fallback: the raw `speakerId` (defensive — shouldn't normally
+ *      happen since the registry is always synthesizable).
+ */
+function resolveSpeakerHeading(
+  seg: TranscriptSegment,
+  registry: MeetingSpeakerRegistry | null | undefined
+): string | null {
+  if (registry) {
+    const entry = registry.speakers[seg.speakerId];
+    if (entry) return entry.label;
+  }
+  if (seg.speaker === "me") return "Me";
+  if (seg.speaker === "others") return "Others";
+  if (seg.speaker === "unknown") return null;
+  return seg.speakerId;
 }
 
 function formatTimestamp(ms: number): string {
@@ -274,16 +343,150 @@ export function buildSpeakerExcerpts(result: TranscriptResult, speaker: "me" | "
     .join("\n");
 }
 
-export function buildTranscriptForLlm(result: TranscriptResult): string {
+/**
+ * Registry-aware version of `buildSpeakerExcerpts`. Replaces the
+ * hardcoded `"me" | "others"` enum filter with a predicate driven by
+ * the meeting's `MeetingSpeakerRegistry`. Used by the prompt
+ * personalization path once diarization can produce more than two
+ * speaker identities.
+ *
+ * `pickUser: true` returns segments whose `speakerId` resolves to an
+ * `isUser: true` registry entry. `pickUser: false` returns everyone
+ * else (including unidentified speakers). Empty string when no
+ * matching segments — callers should pair this with
+ * `buildSpeakerInventory` to give the LLM enough context to handle
+ * the "no user identified" case without implying zero participation
+ * (see the prompt-helper edge case in the migration plan).
+ */
+export function buildSpeakerExcerptsByRegistry(
+  result: TranscriptResult,
+  registry: MeetingSpeakerRegistry | null,
+  pickUser: boolean
+): string {
+  const userIds = new Set<string>(
+    registry
+      ? Object.entries(registry.speakers)
+          .filter(([, entry]) => entry.isUser === true)
+          .map(([id]) => id)
+      : []
+  );
+  return result.segments
+    .filter((seg) =>
+      pickUser ? userIds.has(seg.speakerId) : !userIds.has(seg.speakerId)
+    )
+    .map((seg) => seg.text)
+    .join("\n");
+}
+
+/**
+ * Inventory of speakers detected in this meeting, suitable for
+ * injecting into a prompt as context. Lists each speaker by display
+ * label (resolved from the registry) and marks which one — if any —
+ * has been identified as the user.
+ *
+ * Example output when a user has been identified:
+ *
+ *   This meeting has 3 speakers:
+ *     - "Me" (the user)
+ *     - "Jane"
+ *     - "Speaker C"
+ *
+ * Example output when no user has been identified (e.g. mic-only
+ * multi-person, imported audio):
+ *
+ *   This meeting has 4 speakers (Speaker A, Speaker B, Speaker C,
+ *   Speaker D). None has been identified as the user. Treat all
+ *   speakers as participants of unknown role unless the transcript
+ *   makes it clear.
+ *
+ * Always returns a non-empty string when the meeting has speakers;
+ * empty string when the segment list is empty.
+ */
+export function buildSpeakerInventory(
+  result: TranscriptResult,
+  registry: MeetingSpeakerRegistry | null,
+  userName?: string
+): string {
+  // Find the unique speakerIds in segment order — the renderer needs
+  // a stable order, not whatever Object.keys gives us.
+  const seen = new Set<string>();
+  const orderedIds: string[] = [];
+  for (const seg of result.segments) {
+    if (seen.has(seg.speakerId)) continue;
+    seen.add(seg.speakerId);
+    orderedIds.push(seg.speakerId);
+  }
+  if (orderedIds.length === 0) return "";
+
+  const labelFor = (id: string): string => {
+    const entry = registry?.speakers[id];
+    return entry?.label ?? id;
+  };
+  const isUserId = (id: string): boolean =>
+    registry?.speakers[id]?.isUser === true;
+
+  const userId = orderedIds.find(isUserId);
+  if (userId) {
+    const lines = orderedIds.map((id) => {
+      const label = labelFor(id);
+      if (id === userId) {
+        const suffix = userName ? `${userName} — the user` : "the user";
+        return `  - "${label}" (${suffix})`;
+      }
+      return `  - "${label}"`;
+    });
+    return `This meeting has ${orderedIds.length} speaker${orderedIds.length === 1 ? "" : "s"}:\n${lines.join("\n")}`;
+  }
+
+  // No user identified — be explicit so the LLM doesn't summarize
+  // the meeting as if the user wasn't present.
+  const labels = orderedIds.map(labelFor).join(", ");
+  const userPhrase = userName ? `as ${userName}` : "as the user";
+  return (
+    `This meeting has ${orderedIds.length} speaker${orderedIds.length === 1 ? "" : "s"} ` +
+    `(${labels}). None has been identified ${userPhrase}. Treat all speakers ` +
+    `as participants of unknown role unless the transcript makes it clear.`
+  );
+}
+
+export function buildTranscriptForLlm(
+  result: TranscriptResult,
+  registry?: MeetingSpeakerRegistry | null
+): string {
   if (result.segments.length === 0) {
     return result.fullText || "(empty transcript)";
   }
 
-  // For LLM consumption, include speaker labels inline
+  // For LLM consumption, include speaker labels inline. The label
+  // resolution mirrors `formatTranscriptMarkdown`: prefer the
+  // registry's display label (so renames are reflected in the LLM's
+  // view of the transcript), fall back to the legacy enum for
+  // pre-migration meetings that haven't synthesized a registry yet.
+  //
+  // The skip-on-unknown behavior is preserved — segments labeled
+  // "unknown" via the legacy enum (and segments whose registry
+  // entry is intentionally absent) get no inline prefix so the LLM
+  // sees them as continuous narration rather than misattributing
+  // them.
   return result.segments
     .map((seg) => {
-      const label = seg.speaker !== "unknown" ? `[${seg.speaker}] ` : "";
-      return `${label}${seg.text}`;
+      const label = resolveLlmLabel(seg, registry);
+      return label ? `[${label}] ${seg.text}` : seg.text;
     })
     .join("\n");
+}
+
+function resolveLlmLabel(
+  seg: TranscriptSegment,
+  registry: MeetingSpeakerRegistry | null | undefined
+): string | null {
+  if (registry) {
+    const entry = registry.speakers[seg.speakerId];
+    if (entry) return entry.label;
+  }
+  // Legacy fallback for un-migrated meetings: derive from the
+  // deprecated speaker enum, matching the original behavior of
+  // skipping the label for "unknown".
+  if (seg.speaker === "me" || seg.speaker === "others") return seg.speaker;
+  return null;
 }

@@ -1,6 +1,16 @@
 import fs from "node:fs";
 import OpenAI from "openai";
-import type { AsrProvider, TranscriptResult, TranscriptSegment, AsrCallOptions } from "./provider.js";
+import type {
+  AsrProvider,
+  TranscriptResult,
+  TranscriptSegment,
+  AsrCallOptions,
+  TranscriptSource,
+} from "./provider.js";
+import {
+  defaultSpeakerIdForSource,
+  legacySpeakerToSource,
+} from "./provider.js";
 import { throwIfAborted } from "../../core/abort.js";
 
 export class OpenAIWhisperProvider implements AsrProvider {
@@ -14,7 +24,11 @@ export class OpenAIWhisperProvider implements AsrProvider {
 
   async transcribe(
     audioPath: string,
-    speaker: "me" | "others" | "unknown" = "unknown",
+    speakerOrSource:
+      | "me"
+      | "others"
+      | "unknown"
+      | TranscriptSource = "unknown",
     options?: AsrCallOptions
   ): Promise<TranscriptResult> {
     throwIfAborted(options?.signal);
@@ -35,6 +49,13 @@ export class OpenAIWhisperProvider implements AsrProvider {
 
     const durationMs = Date.now() - start;
 
+    // Whisper has no diarization. Emit one default speakerId per
+    // source — the engine's process-run code (and any downstream
+    // dedup/registry logic) treats it as a single-speaker track.
+    const source = legacySpeakerToSource(speakerOrSource);
+    const speakerId = defaultSpeakerIdForSource(source);
+    const legacySpeaker = legacySpeakerFromArg(speakerOrSource);
+
     // Parse segments from verbose JSON response
     const rawSegments = (response.segments ?? []) as Array<{
       start?: number;
@@ -45,7 +66,9 @@ export class OpenAIWhisperProvider implements AsrProvider {
       start_ms: Math.round((seg.start ?? 0) * 1000),
       end_ms: Math.round((seg.end ?? 0) * 1000),
       text: seg.text.trim(),
-      speaker,
+      source,
+      speakerId,
+      speaker: legacySpeaker,
     }));
 
     const fullText = segments.map((s) => s.text).join(" ");
@@ -57,4 +80,19 @@ export class OpenAIWhisperProvider implements AsrProvider {
       durationMs,
     };
   }
+}
+
+/**
+ * When the caller passed a legacy `speaker` value, keep it as-is on
+ * the segment. When the caller passed a `source`, derive the
+ * deprecated `speaker` field from it (mic→me, system→others,
+ * import→unknown) so legacy consumers still work.
+ */
+function legacySpeakerFromArg(
+  arg: "me" | "others" | "unknown" | TranscriptSource
+): "me" | "others" | "unknown" {
+  if (arg === "me" || arg === "others" || arg === "unknown") return arg;
+  if (arg === "mic") return "me";
+  if (arg === "system") return "others";
+  return "unknown";
 }
