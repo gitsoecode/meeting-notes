@@ -44,6 +44,24 @@ const requiredBinaries = [
       "The Swift CLI that wraps FluidAudio's Parakeet ASR + diarization is built from packages/parakeet-fluid/ (SwiftPM package). Run `npm run build:parakeet-fluid` (or a full `npm run build`) before packaging. Apple Silicon only — packaging must run on an arm64 host. The build script will skip on non-arm64 hosts (no binary produced); this check then fails with this message rather than producing a broken bundle.",
   },
   {
+    name: "ffmpeg",
+    file: path.join(appRoot, "resources", "bin", "ffmpeg"),
+    // Bundled arm64 GPL build (osxexperts.net). Validate the arch so a
+    // wrong-arch copy can't ship. Fetched + hash-verified by
+    // fetch-ffmpeg.mjs; missing here means that step didn't run (it
+    // precedes check:bundle in package:mac / package:mac:sign).
+    expectMachOArch: "arm64",
+    setup:
+      "ffmpeg is now bundled (not downloaded at first run). Run `npm run fetch:ffmpeg` before packaging — it downloads the pinned arm64 build from osxexperts.net, verifies its SHA-256, and stages it in resources/bin/. GPL-3.0; see assets/THIRD_PARTY_LICENSES.md for the notice + source offer.",
+  },
+  {
+    name: "ffprobe",
+    file: path.join(appRoot, "resources", "bin", "ffprobe"),
+    expectMachOArch: "arm64",
+    setup:
+      "ffprobe is bundled alongside ffmpeg (the engine uses it for duration / stream probing). Run `npm run fetch:ffmpeg` before packaging — it stages both. GPL-3.0; see assets/THIRD_PARTY_LICENSES.md.",
+  },
+  {
     name: "mcp-server bundle",
     file: path.join(repoRoot, "packages", "mcp-server", "dist", "packaged", "server.js"),
     setup:

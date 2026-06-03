@@ -4,7 +4,22 @@ This is the running list of things only you can do before the migration ships. U
 
 ## Blocked-on-you decisions
 
-### Which ffmpeg build to bundle (Task #15)
+### ✅ RESOLVED — ffmpeg bundling (Tasks #15/#16): Option A (GPL), DONE
+
+You chose Option A. Implemented + verified:
+- `scripts/fetch-ffmpeg.mjs` downloads the pinned arm64 GPL ffmpeg+ffprobe (osxexperts 8.1), verifies the manifest SHA-256, stages them into `resources/bin/`. Idempotent (stamp file). Runs in `package:mac` / `package:mac:sign` before `check:bundle`.
+- electron-builder bundles them via the existing `resources/bin` extraResources entry; they get Developer-ID + hardened-runtime signed on the same path as `mic-capture`/`parakeet-fluid` (validated by your notarization run — see below).
+- Removed from the required wizard download path: the row stays but the bundled copy makes it auto-ready (0 bytes in the install total, never downloaded). Download machinery kept as a corrupt-bundle/repair fallback.
+- GPL source offer added to `assets/THIRD_PARTY_LICENSES.md` §2 + §5. README updated. The arm64-only shipping target means we only bundle one arch.
+- Verified: fetch downloads+hash-checks+stages; `check:bundle` arch-validates both; install-chain unit tests 31/0; focused Playwright 49/49.
+
+**Still needs your notarization run** to confirm the bundled GPL binaries sign + notarize cleanly end-to-end (they're adhoc-signed pre-package; electron-builder re-signs). This is part of the existing `package:mac:sign` ME-TODO below — nothing ffmpeg-specific beyond running it.
+
+**A latent bug surfaced + fixed while doing this:** the `install-chain.test.mjs` unit test "parakeet ready requires valid Python runtime" had been failing since Task #11 (the parakeet row no longer couples to Python under FluidAudio), but went unnoticed because `npm test` was blocked by the node-gyp/setuptools env issue. Rewrote it to assert the new Python-independent behavior + added a models-absent case. **This is a flag that the full `npm test` gate genuinely needs to run before merge** — fix the setuptools blocker (`/usr/bin/python3` has it; point node-gyp at it) and run it.
+
+---
+
+### (superseded) Which ffmpeg build to bundle (Task #15)
 
 The original GitHub-issue reporter hit "Install failed [download]: aborted" on the current path where the wizard downloads ffmpeg from osxexperts.net. Bundling fixes that, but the choice of build is a licensing call. Three options:
 

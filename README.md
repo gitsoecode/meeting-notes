@@ -17,10 +17,13 @@ End-users do not need to install runtime dependencies by hand: the in-app
 Setup Wizard installs the bits their choices require into app-managed
 locations:
 
-- **ffmpeg / ffprobe** — native arm64 build from osxexperts.net for Apple
-  Silicon (GPL, ad-hoc signed), or LGPL static build from evermeet.cx
-  for Intel Macs. The wizard picks per host arch. (Bundling these
-  directly into the app is planned — see [`docs/plans/parakeet-fluid-migration-handoff.md`](docs/plans/parakeet-fluid-migration-handoff.md) — gated on a license-build choice. Once bundled, this step disappears.)
+- **ffmpeg / ffprobe** — **bundled** inside the app (arm64 GPL build from
+  osxexperts.net), fetched + SHA-256-verified at package time by
+  `scripts/fetch-ffmpeg.mjs`. No longer a wizard download step, so the
+  "Install failed [download]: aborted" onboarding failure can't happen.
+  GPL-3.0 ships as a spawned subprocess (mere aggregation) with a source
+  offer in `assets/THIRD_PARTY_LICENSES.md`. The manifest download path
+  is retained only as a corrupt-bundle repair fallback.
 - **Parakeet (local transcription)** — bundled `parakeet-fluid` Swift
   helper (FluidAudio CoreML). The wizard's install step only fetches
   the model weights (Parakeet TDT v3 + offline diarization, ~700 MB

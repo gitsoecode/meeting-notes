@@ -26,6 +26,9 @@ not download them — they are present from first launch.
 | Electron | MIT | Runtime — https://github.com/electron/electron/blob/main/LICENSE |
 | AudioTee | MIT | macOS CoreAudio tap helper — https://github.com/withfig/autocomplete-tools (sibling repos under withfig); see `node_modules/audiotee/LICENSE` |
 | `mic-capture` (own native helper) | FSL-1.1-ALv2 | Built from `packages/app/native/mic-capture.swift` |
+| `parakeet-fluid` (own native helper) | FSL-1.1-ALv2 | Built from `packages/parakeet-fluid/`. Statically links **FluidAudio** (Apache-2.0, https://github.com/FluidInference/FluidAudio). Parakeet/diarization CoreML weights are NOT bundled — they download into FluidAudio's shared cache on first use, each under its own license (model cards: https://huggingface.co/FluidInference). |
+| ffmpeg | **GPL-3.0-or-later** | Bundled arm64 build from osxexperts.net (`--enable-gpl --enable-libx264 --enable-libx265`). See §5 for the GPL source offer. |
+| ffprobe | **GPL-3.0-or-later** | Bundled arm64 build from osxexperts.net (paired with ffmpeg). See §5. |
 | `better-sqlite3` | MIT | https://github.com/WiseLibs/better-sqlite3/blob/master/LICENSE |
 | `sqlite-vec` | Apache-2.0 | https://github.com/asg017/sqlite-vec/blob/main/LICENSE |
 | React, Radix UI, Tailwind | MIT / Apache-2.0 | UI libraries — see each package's LICENSE under `node_modules` |
@@ -44,14 +47,20 @@ remove them by deleting that directory.
 
 | Tool | Version | License | Build variant | Source URL |
 |---|---|---|---|---|
-| ffmpeg | 7.1.1 | LGPL-2.1-or-later | evermeet.cx LGPL static (no GPL components) | https://evermeet.cx/ffmpeg/ffmpeg-7.1.1.zip |
-| ffprobe | 7.1.1 | LGPL-2.1-or-later | evermeet.cx LGPL static (paired with ffmpeg above) | https://evermeet.cx/ffmpeg/ffprobe-7.1.1.zip |
 | Ollama (CLI) | 0.21.2 | MIT | Universal `ollama-darwin.tgz` from upstream Releases | https://github.com/ollama/ollama/releases/download/v0.21.2/ollama-darwin.tgz |
-| CPython runtime | 3.12.13 | PSF-2.0 | python-build-standalone aarch64-apple-darwin install_only (release 20260414). Used as the host runtime for the Parakeet venv. Apple-Silicon only. | https://github.com/astral-sh/python-build-standalone/releases/download/20260414/cpython-3.12.13%2B20260414-aarch64-apple-darwin-install_only.tar.gz |
 
 `whisper-cli` (whisper.cpp) is intentionally not offered for first beta —
 upstream does not currently ship a signed macOS binary in Releases. When
 that changes, an entry will be added here.
+
+**ffmpeg / ffprobe and Python are no longer downloaded.** ffmpeg +
+ffprobe are now bundled inside the `.app` (see §2 and §5). The CPython
+runtime + Parakeet venv were removed entirely in the FluidAudio
+migration — local transcription is now the bundled `parakeet-fluid`
+helper, which needs no Python. The manifest in
+`packages/app/main/installers/manifest.ts` retains ffmpeg entries only
+as a corrupt-bundle repair fallback; the common path never downloads
+them.
 
 ## 4. Models pulled by Ollama on demand
 
@@ -69,16 +78,38 @@ Common defaults Gistlist suggests in the wizard:
 Gistlist does not redistribute these weights; the user pulls them
 through Ollama as a separate, opt-in step.
 
-## 5. ffmpeg / LGPL note
+## 5. ffmpeg / GPL note and source offer
 
-The ffmpeg build downloaded by the wizard is the LGPL-licensed variant
-from evermeet.cx (no GPL components, no x264/x265 etc.). Source code for
-this exact build is available from evermeet.cx alongside the binary, in
-keeping with the LGPL's source-availability requirement. If you redistribute
-the Gistlist binary plus this ffmpeg copy (uncommon, but possible if you
-package Gistlist into a derivative work), you must comply with LGPL-2.1-
-or-later for the ffmpeg portion specifically — see the FFmpeg legal page:
+Gistlist bundles the **GPL-3.0-or-later** arm64 ffmpeg + ffprobe build
+from osxexperts.net (configured `--enable-gpl --enable-libx264
+--enable-libx265`, ffmpeg 8.1). These ship unmodified inside the `.app`
+at `Contents/Resources/bin/{ffmpeg,ffprobe}`.
+
+**Why bundling GPL ffmpeg alongside FSL-licensed Gistlist is permitted:**
+Gistlist invokes ffmpeg exclusively as a separate command-line
+subprocess (via `execFile`/`spawn`) — it does not link against, embed,
+or statically combine with any ffmpeg/libav* library. Under the GPL this
+is "mere aggregation": the GPL's copyleft covers the ffmpeg binary
+itself but does not extend to the separately-licensed Gistlist
+application that merely calls it at arm's length.
+
+**Corresponding source (GPL §3 / §6 obligation):** the bundled binaries
+are unmodified upstream FFmpeg 8.1. The complete corresponding source
+code is the official FFmpeg 8.1 release, available from:
+
+- Release tarball: https://ffmpeg.org/releases/ffmpeg-8.1.tar.xz
+- Git tag `n8.1`: https://git.ffmpeg.org/ffmpeg.git (tag `n8.1`)
+
+The exact build configuration is recorded in the binary's own
+`ffmpeg -version` output (the `configuration:` line) and in
+`packages/app/scripts/fetch-ffmpeg.mjs`. Gistlist, LLC will also provide
+the corresponding source on request for at least three years from the
+date of distribution. FFmpeg's own legal page:
 https://www.ffmpeg.org/legal.html.
+
+**Guardrail:** this aggregation analysis holds only while ffmpeg remains
+a spawned subprocess. Do not link Gistlist against libav* or modify the
+ffmpeg binary without re-reviewing the license posture.
 
 ## Updates to this notice
 

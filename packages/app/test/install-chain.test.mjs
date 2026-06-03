@@ -186,15 +186,20 @@ test("deriveRequiredInstalls: app-managed binary with system-unverified arch is 
   assert.equal(plan[0].alreadyReady, false);
 });
 
-test("deriveRequiredInstalls: parakeet ready requires valid Python runtime", () => {
-  // The venv-against-broken-Python case — Parakeet binary is on disk
-  // but the Python it was built against failed verification. Forcing
-  // re-install rebuilds the venv against fresh Python.
+test("deriveRequiredInstalls: parakeet readiness is independent of Python (FluidAudio)", () => {
+  // Post-migration: Parakeet is the bundled parakeet-fluid helper +
+  // FluidAudio model cache — there is no Python venv. So parakeet
+  // readiness keys ONLY off deps.parakeet (the model cache state); a
+  // broken/absent Python runtime must NOT drag the row to not-ready
+  // (it did under the old mlx-audio venv coupling). This pins that the
+  // Python coupling is gone.
   const plan = deriveRequiredInstalls({
     deps: {
       ffmpeg: { path: "/opt/ffmpeg" },
       ffprobe: { path: "/opt/ffprobe" },
-      parakeet: { path: "/Users/x/.gistlist/parakeet-venv/bin/mlx_audio.stt.generate" },
+      // parakeet "ready": path set, not an unverified app-managed binary.
+      parakeet: { path: "/Library/Application Support/FluidAudio/Models" },
+      // Python is broken — should be irrelevant now.
       python: {
         path: "/Users/x/.gistlist/bin/python",
         source: "app-installed",
@@ -202,7 +207,30 @@ test("deriveRequiredInstalls: parakeet ready requires valid Python runtime", () 
       },
       ollama: { daemon: false },
     },
-    asrProvider: "parakeet-mlx",
+    asrProvider: "parakeet-fluid",
+    llmProvider: "claude",
+    enableSemanticSearch: false,
+    localLlmModel: null,
+    localLlmInstalled: false,
+    embedAlreadyInstalled: false,
+  });
+  const parakeetRow = plan.find((p) => p.id === "parakeet");
+  assert.ok(parakeetRow);
+  // Ready despite broken Python — the migration decoupled them.
+  assert.equal(parakeetRow.alreadyReady, true);
+});
+
+test("deriveRequiredInstalls: parakeet not-ready when models absent (FluidAudio)", () => {
+  // The real not-ready case now: the FluidAudio model cache is missing
+  // (deps.parakeet.path null), so the row must run its model download.
+  const plan = deriveRequiredInstalls({
+    deps: {
+      ffmpeg: { path: "/opt/ffmpeg" },
+      ffprobe: { path: "/opt/ffprobe" },
+      parakeet: { path: null },
+      ollama: { daemon: false },
+    },
+    asrProvider: "parakeet-fluid",
     llmProvider: "claude",
     enableSemanticSearch: false,
     localLlmModel: null,

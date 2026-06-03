@@ -134,13 +134,23 @@ export function deriveRequiredInstalls(input) {
   /** @type {RequiredInstall[]} */
   const list = [];
 
-  // ffmpeg — always required: engine code paths use it for every recording.
-  // Both ffmpeg AND ffprobe must be present and pass the app-managed-arch
-  // check; a half-installed pair forces re-install.
+  // ffmpeg + ffprobe are now BUNDLED in the app
+  // (Contents/Resources/bin/, fetched at package time by
+  // fetch-ffmpeg.mjs). On every shipped arm64 build the bundled copy
+  // resolves first, so depsCheck reports them ready, this row renders
+  // "Ready", contributes 0 bytes to the "Install all" total (see the
+  // !alreadyReady guard in computeInstallTotal below), and is never
+  // downloaded. That removes the most-reported onboarding failure —
+  // "Install failed [download]: aborted" on ffmpeg.
+  //
+  // The row + the download installer are KEPT as a fallback: if the
+  // bundled copy is ever missing (corrupt bundle, dev build without
+  // fetch:ffmpeg), the row goes pending and the chain repairs it via
+  // the manifest download path — same machinery as before.
   list.push({
     id: "ffmpeg",
     name: "ffmpeg + ffprobe",
-    estimatedBytes: 50 * 1024 * 1024, // ~50 MB
+    estimatedBytes: 50 * 1024 * 1024, // ~50 MB — only shown if NOT bundled
     alreadyReady:
       isToolReady(input.deps.ffmpeg) && isToolReady(input.deps.ffprobe),
   });
