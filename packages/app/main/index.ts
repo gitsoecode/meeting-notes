@@ -27,7 +27,19 @@ import { resolveBin } from "./bundled.js";
 import { resolveAndValidate } from "./installers/validated-resolve.js";
 import { resolveAudioTeeBinary } from "./audiotee-binary.js";
 import { resolveMicCaptureBinary } from "./mic-capture-binary.js";
-import { setFfmpegPath, setFfprobePath, setPythonPath, testAudioCapture } from "@gistlist/engine";
+import {
+  setFfmpegPath,
+  setFfprobePath,
+  setParakeetFluidBinaryPath,
+  setParakeetFluidOnFirstSuccess,
+  setPythonPath,
+  testAudioCapture,
+} from "@gistlist/engine";
+import { resolveParakeetFluidBinary } from "./parakeet-fluid-binary.js";
+import {
+  cleanupAfterFirstSuccess,
+  retryConfigFlipIfNeeded,
+} from "./parakeet-fluid-migration.js";
 import { startAudioRetentionTimer } from "./audio-retention.js";
 import { getStatus as getRecordingStatus } from "./recording.js";
 import { getCachedAudioDevices } from "./device-cache.js";
@@ -333,9 +345,55 @@ app.whenReady().then(async () => {
     // when no app-managed runtime exists.
     const pythonRes = await resolveAndValidate("python");
     if (pythonRes.injectable && pythonRes.path) setPythonPath(pythonRes.path);
+    // Inject the path to the bundled `parakeet-fluid` Swift helper so the
+    // ASR provider (parakeet-fluid.ts) doesn't have to know about
+    // Electron's resourcesPath layout. Resolution lives in
+    // app/main/parakeet-fluid-binary.ts; returns undefined when the
+    // bundle is missing it (Intel host, broken DMG, dev tree before
+    // build:parakeet-fluid has run). The engine surfaces a "helper
+    // missing" repair state in that case.
+    const parakeetFluidPath = resolveParakeetFluidBinary();
+    if (parakeetFluidPath) setParakeetFluidBinaryPath(parakeetFluidPath);
+    // Wire the post-success hook so the FIRST successful FluidAudio
+    // transcription triggers cleanup of the old Python venv + runtime.
+    // The hook itself is idempotent (gated by a marker file at
+    // ~/.gistlist/.parakeet-fluid-validated) so subsequent transcribes
+    // are zero-cost.
+    setParakeetFluidOnFirstSuccess(() => cleanupAfterFirstSuccess());
   } catch {
     // Non-fatal: engine falls back to bare "ffmpeg"/"ffprobe"/"python3" via PATH.
   }
+
+  // Retry a previously-incomplete config flip if the cleanup marker
+  // is present but the config still says "parakeet-mlx" (rare disk-
+  // full or permission edge case during the last cleanup). Cheap
+  // synchronous no-op when state is consistent.
+  retryConfigFlipIfNeeded();
+
+  // Fire-and-forget migration check. Surfaces a "models-missing" /
+  // "unsupported-platform" / "helper-failed" state via the migration
+  // module's logger and (in a follow-up: Task #11 wizard rewrite) via
+  // an IPC channel the renderer can subscribe to. Does NOT block app
+  // launch and does NOT delete the old Python venv until a
+  // transcription succeeds on the new path (cleanupAfterFirstSuccess
+  // wires that, called from the transcription completion hook).
+  void (async () => {
+    try {
+      const { runMigrationCheckOnStartup } = await import(
+        "./parakeet-fluid-migration.js"
+      );
+      const result = await runMigrationCheckOnStartup();
+      appLogger.info("parakeet-fluid migration check completed", {
+        processType: "parakeet-fluid-migration",
+        detail: result.kind,
+      });
+    } catch (err) {
+      appLogger.warn("parakeet-fluid migration check threw", {
+        processType: "parakeet-fluid-migration",
+        detail: err instanceof Error ? err.message : String(err),
+      });
+    }
+  })();
 
   registerIpcHandlers();
   appLogger.info("App ready");
